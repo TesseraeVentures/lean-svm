@@ -292,12 +292,11 @@ structure SvmState where
   altBn128Compression : UInt64 → List UInt8 → CryptoOutcome := fun _ _ => .refused
   /-- What `sol_poseidon` does with its parameters, its endianness and its input values. -/
   poseidon : UInt64 → UInt64 → List (List UInt8) → CryptoOutcome := fun _ _ _ => .refused
-  /-- What `sol_try_find_program_address` answers for a list of seeds and a program's address: the
-      address those seeds derive for that program with the highest last seed that gives one, and
-      that last seed. `none` when no last seed gives an address. The hash and the curve are not
-      modelled in Lean: it is a function, so the same seeds and the same program always have the
-      same answer, which is what a program relies on. The default finds nothing. -/
-  findProgramAddress : List (List UInt8) → List UInt8 → Option (List UInt8 × UInt8) := fun _ _ => none
+  /-- If 32 bytes are a point of the Ed25519 curve, which is what `sol_try_find_program_address`
+      asks of each address it tries. The curve is not modelled in Lean: it is a function, so a
+      theorem about a program holds for every such function. The default says every 32 bytes are
+      on the curve, so that no address is found by accident in the default state. -/
+  onCurve : List UInt8 → Bool := fun _ => true
 
 namespace SvmState
 
@@ -1159,57 +1158,127 @@ theorem sysPoseidon_ok_zero_iff (parameters endianness valsPtr valsLen resultPtr
     exact ⟨fun h => ⟨UInt64.not_lt.mp hlen, h⟩, fun h => h.2⟩
 
 namespace ProgramAddress
-  /-- The most seeds an address is derived from. The runtime ends the program on more. -/
+  /-- The most seeds an address is derived from, the last seed included. -/
   abbrev maxSeeds   : UInt64 := 16
   /-- The most bytes one seed has. The runtime ends the program on more. -/
   abbrev maxSeedLen : Nat := 32
+
+  /-- "ProgramDerivedAddress": the 21 bytes the runtime hashes after the program's address. -/
+  def marker : List UInt8 :=
+    [0x50, 0x72, 0x6f, 0x67, 0x72, 0x61, 0x6d, 0x44, 0x65, 0x72, 0x69, 0x76, 0x65, 0x64,
+     0x41, 0x64, 0x64, 0x72, 0x65, 0x73, 0x73]
+
+  /-- The 32 bytes that a list of seeds, a last seed and a program's address give: the SHA-256 of
+      the seeds one after another, the last seed as one byte, the program's address and the
+      marker. They are a program address if they are not a point of the curve. -/
+  def candidate (seeds : List (List UInt8)) (lastSeed : Nat) (programId : List UInt8) : List UInt8 :=
+    Sha256.hash (seeds.flatten ++ [UInt8.ofNat lastSeed] ++ programId ++ marker)
+
+  theorem candidate_length (seeds : List (List UInt8)) (lastSeed : Nat) (programId : List UInt8) :
+      (candidate seeds lastSeed programId).length = 32 :=
+    Sha256.hash_length _
 end ProgramAddress
+
+/-- The search `sol_try_find_program_address` makes: last seeds from `n` down to 1, and the first
+    whose 32 bytes are not on the curve. The runtime starts at 255 and never tries 0. -/
+def SvmState.findProgramAddress (s : SvmState) (seeds : List (List UInt8)) (programId : List UInt8) :
+    Nat → Option Nat
+  | 0 => none
+  | n + 1 =>
+    if s.onCurve (ProgramAddress.candidate seeds (n + 1) programId) then
+      s.findProgramAddress seeds programId n
+    else some (n + 1)
+
+/-- **THEOREM (`findProgramAddress_some`)**: the last seed the search answers is between 1 and
+    where it started, its 32 bytes are not on the curve, and every higher last seed's are. So it
+    is the highest that gives an address, and there is one answer. -/
+theorem SvmState.findProgramAddress_some (s : SvmState) (seeds : List (List UInt8))
+    (programId : List UInt8) : ∀ (n k : Nat), s.findProgramAddress seeds programId n = some k →
+      1 ≤ k ∧ k ≤ n ∧
+      s.onCurve (ProgramAddress.candidate seeds k programId) = false ∧
+      ∀ j, k < j → j ≤ n → s.onCurve (ProgramAddress.candidate seeds j programId) = true := by
+  intro n
+  induction n with
+  | zero => intro k h; simp [SvmState.findProgramAddress] at h
+  | succ n ih =>
+    intro k h
+    unfold SvmState.findProgramAddress at h
+    by_cases hc : s.onCurve (ProgramAddress.candidate seeds (n + 1) programId) = true
+    · simp only [hc, ↓reduceIte] at h
+      obtain ⟨h1, hn, hoff, hall⟩ := ih k h
+      refine ⟨h1, by omega, hoff, ?_⟩
+      intro j hkj hjn
+      by_cases hj : j = n + 1
+      · rw [hj]; exact hc
+      · exact hall j hkj (by omega)
+    · have hoff : s.onCurve (ProgramAddress.candidate seeds (n + 1) programId) = false := by
+        simpa using hc
+      simp only [hoff, Bool.false_eq_true, ↓reduceIte] at h
+      have hk : k = n + 1 := (Option.some.inj h).symm
+      subst hk
+      refine ⟨by omega, by omega, hoff, ?_⟩
+      intro j hkj hjn
+      omega
 
 /-- The address the `seedsLen` seeds described at `seedsPtr` derive for the program whose address
     is at `programIdPtr`, with the highest last seed that gives one, via
     `sol_try_find_program_address(seeds, seeds_len, program_id, address, bump_seed)`. Writes the
     32 bytes of the address at `addressPtr` and the last seed at `bumpPtr`, and returns `0`.
-    Returns `1` and writes nothing when no last seed gives an address. More than sixteen seeds, a
-    seed of more than 32 bytes, or a `bumpPtr` inside the 32 bytes at `addressPtr` end the
-    program, as in the runtime. -/
+    Returns `1` and writes nothing when no last seed gives an address, which is always so with
+    sixteen seeds, since the last seed would be a seventeenth. More than sixteen seeds or a seed
+    of more than 32 bytes end the program, and so does an address found with `bumpPtr` inside
+    the 32 bytes at `addressPtr`, as in the runtime. -/
 @[noinline] def sysTryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
     (s : SvmState) : SvmStep UInt64 :=
   let seeds := s.readSlices seedsPtr seedsLen.toNat
-  if seedsLen > ProgramAddress.maxSeeds || seeds.any (fun seed => seed.length > ProgramAddress.maxSeedLen)
-      || (addressPtr ≤ bumpPtr && bumpPtr - addressPtr < 32) then
+  if seedsLen > ProgramAddress.maxSeeds || seeds.any (fun seed => seed.length > ProgramAddress.maxSeedLen) then
     .err Err.invalidArgument s
+  else if seedsLen == ProgramAddress.maxSeeds then
+    .ok 1 s
   else
-    match s.findProgramAddress seeds (s.readBytes programIdPtr 32) with
-    | some (address, bump) =>
-      if address.length == 32 then .ok 0 ((s.writeBytes addressPtr address).writeU8 bumpPtr bump)
-      else .ok 1 s
+    match s.findProgramAddress seeds (s.readBytes programIdPtr 32) 255 with
     | none => .ok 1 s
+    | some lastSeed =>
+      if addressPtr ≤ bumpPtr && bumpPtr - addressPtr < 32 then .err Err.invalidArgument s
+      else
+        .ok 0 ((s.writeBytes addressPtr
+          (ProgramAddress.candidate seeds lastSeed (s.readBytes programIdPtr 32))).writeU8 bumpPtr
+          (UInt8.ofNat lastSeed))
 
 /-- **THEOREM (`sysTryFindProgramAddress_ok_zero`)**: when `sol_try_find_program_address` returns
-    `0`, the runtime's derivation answered an address of 32 bytes and a last seed for the seeds
-    and the program it was given, and those are what was written. -/
+    `0`, what it wrote is the SHA-256 of the seeds it was given, a last seed between 1 and 255,
+    the program's address and the marker, and that last seed. Those 32 bytes are not on the
+    curve, and those of every higher last seed are. So the address is the one the runtime's own
+    derivation gives, and the seeds and the program have no other. -/
 theorem sysTryFindProgramAddress_ok_zero (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
     (s s' : SvmState)
     (h : sysTryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr s = .ok 0 s') :
-    ∃ address bump,
-      s.findProgramAddress (s.readSlices seedsPtr seedsLen.toNat) (s.readBytes programIdPtr 32) =
-        some (address, bump) ∧
-      address.length = 32 ∧
-      s' = (s.writeBytes addressPtr address).writeU8 bumpPtr bump := by
+    ∃ lastSeed : Nat,
+      1 ≤ lastSeed ∧ lastSeed ≤ 255 ∧
+      s.onCurve (ProgramAddress.candidate (s.readSlices seedsPtr seedsLen.toNat) lastSeed
+        (s.readBytes programIdPtr 32)) = false ∧
+      (∀ j, lastSeed < j → j ≤ 255 →
+        s.onCurve (ProgramAddress.candidate (s.readSlices seedsPtr seedsLen.toNat) j
+          (s.readBytes programIdPtr 32)) = true) ∧
+      s' = (s.writeBytes addressPtr
+        (ProgramAddress.candidate (s.readSlices seedsPtr seedsLen.toNat) lastSeed
+          (s.readBytes programIdPtr 32))).writeU8 bumpPtr (UInt8.ofNat lastSeed) := by
   unfold sysTryFindProgramAddress at h
   simp only at h
   split at h
   · cases h
   · split at h
-    · next address bump hfound =>
-      split at h
-      · next hlen =>
-        simp only [SvmStep.ok.injEq, true_and] at h
-        exact ⟨address, bump, hfound, by simpa using hlen, h.symm⟩
-      · simp only [SvmStep.ok.injEq] at h
-        exact absurd h.1 (by decide)
     · simp only [SvmStep.ok.injEq] at h
       exact absurd h.1 (by decide)
+    · split at h
+      · simp only [SvmStep.ok.injEq] at h
+        exact absurd h.1 (by decide)
+      · next lastSeed hfound =>
+        split at h
+        · cases h
+        · simp only [SvmStep.ok.injEq, true_and] at h
+          obtain ⟨h1, hn, hoff, hall⟩ := s.findProgramAddress_some _ _ 255 lastSeed hfound
+          exact ⟨lastSeed, h1, hn, hoff, hall, h.symm⟩
 
 /-! ### Ergonomic `SolanaM` Wrappers -/
 

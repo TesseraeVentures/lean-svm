@@ -491,18 +491,24 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   requireFresh nf
   if second then requireFresh nf2
 
-/-- Take a nullifier's account. Its address is the one the runtime derives for this program
-    from the seeds "null" and the nullifier, with the highest last seed that gives an address:
-    the program asks the runtime for it and takes no other account. Then it funds the account
-    and makes this program its owner with a call signed by those seeds. -/
-@[noinline] def claim (sysProg payer nf progId nullifier : Ptr) : SolanaM Unit := do
-  -- two seeds as (address, length) at 0, the tag at 32, the address found at 40, its last seed at 72
-  let seeds ← stackAlloc 80
+/-- Write the two seeds of a nullifier's account where the runtime reads them: at `seeds`, two
+    (address, length) pairs, the first for the four bytes "null" kept at `seeds + 32` and the
+    second for the 32 bytes of the nullifier. -/
+@[noinline] def writeNullifierSeeds (seeds nullifier : Ptr) : SolanaM Unit := do
   storeU32 seeds 32 nullifierTag
   storeU64 seeds 0 (seeds + 32)
   storeU64 seeds 8 4
   storeU64 seeds 16 nullifier
   storeU64 seeds 24 32
+
+/-- Take a nullifier's account. Its address is the one the runtime derives for this program
+    from the seeds "null" and the nullifier, with the highest last seed that gives an address:
+    the program asks the runtime for it and takes no other account. Then it funds the account
+    and makes this program its owner with a call signed by those seeds. -/
+@[noinline] def claim (sysProg payer nf progId nullifier : Ptr) : SolanaM Unit := do
+  -- the seeds at 0 and their tag at 32, the address found at 40, its last seed at 72
+  let seeds ← stackAlloc 80
+  writeNullifierSeeds seeds nullifier
   let rc ← tryFindProgramAddress seeds 2 progId (seeds + 40) (seeds + 72)
   SolanaM.require (rc == 0) errNullifierAccount
   let same ← pubkeyEq (seeds + 40) (AccountView.keyPtr nf)
@@ -1062,43 +1068,95 @@ theorem requireMarked_ok {nf : Ptr} {s s' : SvmState}
   rw [← hOwn.1, hb'] at hnot
   exact absurd hnot (by decide)
 
-/-- **THEOREM (`claim_takes_the_derived_account`)**: a nullifier's account is taken only if the
-    runtime's derivation answered an address for the two seeds the program gave it and this
-    program's address, and the account's address is those 32 bytes. The derivation is a
-    function of the seeds and the program, so one nullifier has one account.
+/-- A read past a write to other bytes: `readU64_writeU64_disjoint`, its conditions as one. -/
+theorem read_past (s : SvmState) (a b v : UInt64)
+    (h : (a + 8 ≤ b ∨ b + 8 ≤ a) ∧ a ≤ 0xFFFFFFFFFFFFFFF7 ∧ b ≤ 0xFFFFFFFFFFFFFFF7) :
+    (s.writeU64 a v).readU64 b = s.readU64 b :=
+  SvmState.readU64_writeU64_disjoint s a b v h.1 h.2.1 h.2.2
 
-    The seeds are read from where the program wrote them, `seeds`: the four bytes "null" and
-    the 32 bytes of the nullifier. That they are those bytes is not stated here. -/
+/-- The seeds the runtime is given for a nullifier's account are two: the four bytes at
+    `seeds + 32`, where the program writes "null", and the 32 bytes of the nullifier. The
+    condition says the buffer's address does not wrap. -/
+theorem writeNullifierSeeds_ok {seeds nullifier : Ptr} {s s' : SvmState}
+    (hs : seeds ≤ 0x0000FFFFFFFFFFFF)
+    (h : writeNullifierSeeds seeds nullifier s = .ok () s') :
+    s'.readSlices seeds 2 = [s'.readBytes (seeds + 32) 4, s'.readBytes nullifier 32] := by
+  have h0 : seeds + 0 = seeds := by bv_decide
+  have h24 : seeds + 16 + 8 = seeds + 24 := by bv_decide
+  simp only [writeNullifierSeeds, storeU32, storeU64, rawStoreU32, rawStoreU64, Bind.bind, SolanaM.bind,
+    SvmStep.ok.injEq, true_and, h0] at h
+  subst h
+  have r0 : (((((s.writeU32 (seeds + 32) nullifierTag).writeU64 seeds (seeds + 32)).writeU64 (seeds + 8) 4).writeU64
+      (seeds + 16) nullifier).writeU64 (seeds + 24) 32).readU64 seeds = seeds + 32 := by
+    rw [read_past, read_past, read_past, SvmState.readU64_writeU64_same]
+    all_goals bv_decide
+  have r8 : (((((s.writeU32 (seeds + 32) nullifierTag).writeU64 seeds (seeds + 32)).writeU64 (seeds + 8) 4).writeU64
+      (seeds + 16) nullifier).writeU64 (seeds + 24) 32).readU64 (seeds + 8) = 4 := by
+    rw [read_past, read_past, SvmState.readU64_writeU64_same]
+    all_goals bv_decide
+  have r16 : (((((s.writeU32 (seeds + 32) nullifierTag).writeU64 seeds (seeds + 32)).writeU64 (seeds + 8) 4).writeU64
+      (seeds + 16) nullifier).writeU64 (seeds + 24) 32).readU64 (seeds + 16) = nullifier := by
+    rw [read_past, SvmState.readU64_writeU64_same]
+    all_goals bv_decide
+  have r24 : (((((s.writeU32 (seeds + 32) nullifierTag).writeU64 seeds (seeds + 32)).writeU64 (seeds + 8) 4).writeU64
+      (seeds + 16) nullifier).writeU64 (seeds + 24) 32).readU64 (seeds + 24) = 32 :=
+    SvmState.readU64_writeU64_same _ _ _
+  have t4 : (4 : UInt64).toNat = 4 := rfl
+  have t32 : (32 : UInt64).toNat = 32 := rfl
+  simp only [SvmState.readSlices, h24, r0, r8, r16, r24, t4, t32]
+
+/-- **THEOREM (`claim_takes_the_derived_account`)**: a nullifier's account is taken only if its
+    address is the SHA-256 of the four bytes the program wrote for the tag "null", the 32 bytes
+    of the nullifier, a last seed between 1 and 255, this program's address and the runtime's
+    marker, and those 32 bytes are not on the curve while every higher last seed's are. That
+    is the address the runtime derives, and a nullifier has one.
+
+    `sa` is the state when the runtime is asked, and the account's address is compared with
+    the 32 bytes the runtime then wrote at `seeds + 40`. The condition says the stack buffer's
+    address does not wrap. That the four bytes are "null" is in the source and not in this
+    statement. -/
 theorem claim_takes_the_derived_account {sysProg payer nf progId nullifier : Ptr} {s s' : SvmState}
+    (hsp : s.stackSp - 80 ≤ 0x0000FFFFFFFFFFFF)
     (h : claim sysProg payer nf progId nullifier s = .ok () s') :
-    ∃ (sa : SvmState) (seeds : Ptr) (address : List UInt8) (bump : UInt8),
-      sa.findProgramAddress (sa.readSlices seeds 2) (sa.readBytes progId 32) = some (address, bump) ∧
-      address.length = 32 ∧
-      SameKey ((sa.writeBytes (seeds + 40) address).writeU8 (seeds + 72) bump) (seeds + 40)
-        (AccountView.keyPtr nf) := by
+    ∃ (sa : SvmState) (seeds : Ptr) (lastSeed : Nat),
+      1 ≤ lastSeed ∧ lastSeed ≤ 255 ∧
+      sa.onCurve (ProgramAddress.candidate [sa.readBytes (seeds + 32) 4, sa.readBytes nullifier 32] lastSeed
+        (sa.readBytes progId 32)) = false ∧
+      (∀ j, lastSeed < j → j ≤ 255 →
+        sa.onCurve (ProgramAddress.candidate [sa.readBytes (seeds + 32) 4, sa.readBytes nullifier 32] j
+          (sa.readBytes progId 32)) = true) ∧
+      SameKey ((sa.writeBytes (seeds + 40)
+          (ProgramAddress.candidate [sa.readBytes (seeds + 32) 4, sa.readBytes nullifier 32] lastSeed
+            (sa.readBytes progId 32))).writeU8 (seeds + 72) (UInt8.ofNat lastSeed))
+        (seeds + 40) (AccountView.keyPtr nf) := by
   unfold claim at h
-  obtain ⟨seeds, s1, _, h1⟩ := bind_ok_elim h
-  obtain ⟨_, s2, _, h2⟩ := bind_ok_elim h1
-  obtain ⟨_, s3, _, h3⟩ := bind_ok_elim h2
-  obtain ⟨_, s4, _, h4⟩ := bind_ok_elim h3
-  obtain ⟨_, s5, _, h5⟩ := bind_ok_elim h4
-  obtain ⟨_, sa, _, h6⟩ := bind_ok_elim h5
-  obtain ⟨rc, s7, hFind, h7⟩ := bind_ok_elim h6
+  obtain ⟨seeds, s1, hAlloc, h1⟩ := bind_ok_elim h
+  obtain ⟨_, sa, hSeeds, h2⟩ := bind_ok_elim h1
+  obtain ⟨rc, s7, hFind, h7⟩ := bind_ok_elim h2
   obtain ⟨_, s8, hRc, h8⟩ := bind_ok_elim h7
   obtain ⟨same, s9, hEq, h9⟩ := bind_ok_elim h8
   obtain ⟨_, s10, hSame, _⟩ := bind_ok_elim h9
+  simp only [stackAlloc, rawStackAlloc, SvmStep.ok.injEq] at hAlloc
+  have h80 : ((80 : UInt64) + 7) &&& 0xFFFFFFFFFFFFFFF8 = 80 := by decide
+  rw [h80] at hAlloc
+  have hs : seeds ≤ 0x0000FFFFFFFFFFFF := by rw [← hAlloc.1]; exact hsp
+  have hslices := writeNullifierSeeds_ok hs hSeeds
   obtain ⟨hrc, e8⟩ := require_ok hRc
   have hrc0 : rc = 0 := by simpa using hrc
   rw [hrc0] at hFind
   simp only [tryFindProgramAddress] at hFind
-  obtain ⟨address, bump, hfound, hlen, e7⟩ :=
+  obtain ⟨lastSeed, h1', hn, hoff, hall, e7⟩ :=
     sysTryFindProgramAddress_ok_zero seeds 2 progId (seeds + 40) (seeds + 72) sa s7 hFind
+  have t2 : (2 : UInt64).toNat = 2 := rfl
+  rw [t2, hslices] at hoff hall e7
   rw [e8, e7] at hEq
   obtain ⟨b, hb, hiff⟩ := pubkeyEq_spec (seeds + 40) (AccountView.keyPtr nf)
-    ((sa.writeBytes (seeds + 40) address).writeU8 (seeds + 72) bump)
+    ((sa.writeBytes (seeds + 40)
+      (ProgramAddress.candidate [sa.readBytes (seeds + 32) 4, sa.readBytes nullifier 32] lastSeed
+        (sa.readBytes progId 32))).writeU8 (seeds + 72) (UInt8.ofNat lastSeed))
   rw [hb] at hEq
   simp only [SvmStep.ok.injEq] at hEq
-  exact ⟨sa, seeds, address, bump, hfound, hlen, hiff.mp (by rw [hEq.1]; exact (require_ok hSame).1)⟩
+  exact ⟨sa, seeds, lastSeed, h1', hn, hoff, hall, hiff.mp (by rw [hEq.1]; exact (require_ok hSame).1)⟩
 
 /-- **THEOREM (`markSpent_ok`)**: marking succeeds only if, when it is done, the system program no
     longer owns the nullifier's account, nor the second nullifier's when there is a second note.
@@ -1340,12 +1398,6 @@ theorem shieldedPool_spends_only_until_its_last_slot
 
 /-! ### A note is spent once -/
 
-/-- A read past a write to other bytes: `readU64_writeU64_disjoint`, its conditions as one. -/
-theorem read_past (s : SvmState) (a b v : UInt64)
-    (h : (a + 8 ≤ b ∨ b + 8 ≤ a) ∧ a ≤ 0xFFFFFFFFFFFFFFF7 ∧ b ≤ 0xFFFFFFFFFFFFFFF7) :
-    (s.writeU64 a v).readU64 b = s.readU64 b :=
-  SvmState.readU64_writeU64_disjoint s a b v h.1 h.2.1 h.2.2
-
 theorem setLamports_ok {acc v : UInt64} {s s' : SvmState}
     (h : AccountView.setLamports acc v s = .ok () s') :
     s' = s.writeU64 (acc + ABI.accLamportsOffset) v := by
@@ -1434,9 +1486,9 @@ theorem shieldedPool_spend_marks_the_nullifiers
     The second spend is taken in the state the first one left. That other instructions in
     between leave the account marked rests on the runtime: only this program can change an
     account it owns. That a nullifier has one account and no other rests on the runtime too: the
-    program takes only the address the runtime derives from the nullifier
-    (`claim_takes_the_derived_account`), and the signed call in `claim` is allowed only for it.
-    Both are tested on LiteSVM, not proved. -/
+    program takes only the address the runtime derives from the nullifier, which is proved
+    (`claim_takes_the_derived_account`), and that an address is one account is the runtime's.
+    That is tested on LiteSVM, not proved. -/
 theorem shieldedPool_no_double_spend
     (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr)
     (recipient' nf2' payer' sysProg' relayer' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
