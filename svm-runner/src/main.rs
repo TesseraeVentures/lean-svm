@@ -429,12 +429,16 @@ fn test_private_spend() {
 /// Then tokens. 250.75 of an SPL token goes in, 100.25 comes out to a token account, and the rest is
 /// split between two notes inside the pool. A Token-2022 token is deposited into the ring and taken
 /// out through it. A token's note cannot be taken out as SOL or as another token.
+///
+/// Then joins. One spend takes two notes, 6.89 SOL and 3.11 SOL, and pays out 10 SOL, and one takes
+/// two notes of the token. Neither note of a join can be spent again, and a spent note cannot be joined.
 fn test_shielded_pool() {
     use shielded_pool_fixture::*;
     const POOL_LEN: usize = 1768;
     const NULLIFIER_RENT: u64 = 890_880;
     const NEVER_A_ROOT: [u8; 32] = [0x11; 32];
     const NO_RING: [u8; 32] = [0; 32];
+    const NO_SECOND_NOTE: [u8; 32] = [0; 32];
 
     let so = load_so("shielded_pool.so");
     let mut svm = LiteSVM::new();
@@ -489,17 +493,24 @@ fn test_shielded_pool() {
     // A spend: the proof's three points, the nullifier, the two new leaves, the root the proof was built
     // against, and the address of the nullifier's account.
     type Spend<'a> = (&'a [u8; 32], &'a [u8; 64], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], Address);
-    // The instruction data of a spend ends with the ring of its two new notes.
-    let spend_data = |s: Spend, amount: u64, out_ring: &[u8; 32]| -> Vec<u8> {
-        [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..], &out_ring[..]].concat()
+    // The instruction data of a spend ends with the ring of its two new notes and its second nullifier,
+    // which is zero for a spend of one note.
+    let join_data = |s: Spend, amount: u64, out_ring: &[u8; 32], nullifier2: &[u8; 32]| -> Vec<u8> {
+        [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..], &out_ring[..], &nullifier2[..]].concat()
     };
-    let spend_accounts = |to: Address, nullifier_account: Address| vec![
+    let spend_data = |s: Spend, amount: u64, out_ring: &[u8; 32]| join_data(s, amount, out_ring, &NO_SECOND_NOTE);
+    let join_accounts = |to: Address, nullifier_account: Address, nullifier2_account: Address| vec![
         AccountMeta::new(pool, false),
         AccountMeta::new(to, false),
         AccountMeta::new(nullifier_account, false),
+        AccountMeta::new(nullifier2_account, false),
         AccountMeta::new(payer.pubkey(), true),
         AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
     ];
+    // With one note, the account in the second nullifier's place is not looked at. Any account does: here
+    // an address nothing lives at, so that every account of a spend is passed once, as a ring asks.
+    let no_second_account = Address::new_unique();
+    let spend_accounts = |to: Address, nullifier_account: Address| join_accounts(to, nullifier_account, no_second_account);
     let spend = |to: Address, s: Spend, amount: u64| Instruction {
         program_id, accounts: spend_accounts(to, s.7), data: spend_data(s, amount, &NO_RING),
     };
@@ -774,8 +785,8 @@ fn test_shielded_pool() {
     };
     // A spend of tokens: the pool's five accounts, then the pool's token account, its authority, the mint
     // and the token program. The data is a spend's, with 4 for its first byte.
-    let token_spend_accounts = |to: Address, nullifier_account: Address, authority: Address, vault: Address, mint: Address, token_program: Address| [
-        spend_accounts(to, nullifier_account),
+    let token_join_accounts = |to: Address, nullifier_account: Address, nullifier2_account: Address, authority: Address, vault: Address, mint: Address, token_program: Address| [
+        join_accounts(to, nullifier_account, nullifier2_account),
         vec![
             AccountMeta::new(vault, false),
             AccountMeta::new_readonly(authority, false),
@@ -783,6 +794,9 @@ fn test_shielded_pool() {
             AccountMeta::new_readonly(token_program, false),
         ],
     ].concat();
+    let token_spend_accounts = |to: Address, nullifier_account: Address, authority: Address, vault: Address, mint: Address, token_program: Address| {
+        token_join_accounts(to, nullifier_account, no_second_account, authority, vault, mint, token_program)
+    };
     let token_spend_data = |s: Spend, amount: u64| -> Vec<u8> {
         let mut data = spend_data(s, amount, &NO_RING);
         data[0] = 4;
@@ -878,9 +892,73 @@ fn test_shielded_pool() {
     // SOL in the pool is what it was before the tokens came.
     assert_eq!(lamports(&svm, &pool), pool_sol);
 
+    // 11. Joins. The holder kept a note of 6.89 SOL in step 7. A deposit of 3.11 SOL to a second key of theirs
+    //     makes another. One spend takes both and pays out 10 SOL, which neither holds alone.
+    send(&mut svm, deposit(payer.pubkey(), true, JOIN_AMOUNT, &JOIN_KEY)).expect("the deposit to be joined failed");
+    assert_eq!(root(&svm), ROOT_AFTER_JOIN_DEPOSIT);
+    assert_eq!(EIGHTH_ROOT, ROOT_AFTER_JOIN_DEPOSIT);
+    assert_eq!(JOINED, KEPT + JOIN_AMOUNT);
+    let eighth_account = Address::new_from_array(EIGHTH_NULLIFIER_ACCOUNT);
+    let eighth_account2 = Address::new_from_array(EIGHTH_NULLIFIER2_ACCOUNT);
+    let eighth: Spend = (&EIGHTH_A, &EIGHTH_B, &EIGHTH_C, &EIGHTH_NULLIFIER, &EIGHTH_OUT1, &EIGHTH_OUT2, &EIGHTH_ROOT, eighth_account);
+    let join = |to: Address, s: Spend, amount: u64, nullifier2: &[u8; 32], nullifier2_account: Address| Instruction {
+        program_id, accounts: join_accounts(to, s.7, nullifier2_account), data: join_data(s, amount, &NO_RING, nullifier2),
+    };
+    // 11a. The proof is for both notes. Without the second nullifier it does not fit, nor with another one.
+    //      The second note's account must be its nullifier's, and it cannot be the first note again.
+    refused_with(send(&mut svm, spend(recipient, eighth, JOINED)), 7, "a join's proof with its second note left out");
+    refused_with(send(&mut svm, join(recipient, eighth, JOINED, &FIRST_NULLIFIER, eighth_account2)), 7, "a join's proof with another second nullifier");
+    refused_with(send(&mut svm, join(recipient, eighth, JOINED + 1, &EIGHTH_NULLIFIER2, eighth_account2)), 7, "one lamport more than the two notes hold");
+    assert!(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, stranger)).is_err(), "a second account that is no nullifier's");
+    assert!(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER, eighth_account)).is_err(), "the same note as both notes of a join");
+    assert!(!spent(&svm, &eighth_account) && !spent(&svm, &eighth_account2), "a refused join marks no nullifier");
+    assert_eq!(root(&svm), ROOT_AFTER_JOIN_DEPOSIT);
+
+    // 11b. The join: 10 SOL to the recipient, and both nullifiers' accounts are the program's.
+    let recipient_joined = lamports(&svm, &recipient);
+    let pool_joined = lamports(&svm, &pool);
+    let c_join = send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, eighth_account2)).expect("the join failed").compute_units_consumed;
+    assert_eq!(lamports(&svm, &recipient), recipient_joined + JOINED);
+    assert_eq!(lamports(&svm, &pool), pool_joined - JOINED);
+    assert!(spent(&svm, &eighth_account) && spent(&svm, &eighth_account2), "both notes are spent");
+    assert_eq!(root(&svm), ROOT_AFTER_EIGHTH);
+
+    // 11c. Neither note can be spent again, in either place. The second note's account as the note of a
+    //      spend is refused (error 8), and so is a spent note's account as the second note of a join. The
+    //      first place there is an account nothing has claimed, so the refusal is the second's.
+    refused_with(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, eighth_account2)), 8, "the join a second time");
+    let second_alone: Spend = (eighth.0, eighth.1, eighth.2, &EIGHTH_NULLIFIER2, eighth.4, eighth.5, eighth.6, eighth_account2);
+    refused_with(send(&mut svm, spend(recipient, second_alone, JOIN_AMOUNT)), 8, "the second note of a join, spent again alone");
+    let unclaimed = Address::new_unique();
+    svm.set_account(unclaimed, Account { lamports: 1_000_000, data: vec![], owner: SYSTEM_PROGRAM_ID, ..Default::default() }).unwrap();
+    let onto_spent: Spend = (eighth.0, eighth.1, eighth.2, eighth.3, eighth.4, eighth.5, eighth.6, unclaimed);
+    refused_with(send(&mut svm, join(recipient, onto_spent, JOINED, &EIGHTH_NULLIFIER, eighth_account)), 8, "a spent note as the second note of a join");
+    assert_eq!(lamports(&svm, &recipient), recipient_joined + JOINED);
+
+    // 11d. A join of tokens: the two notes of step 10e, 50.5 and 100, paid out together.
+    let ninth_account = Address::new_from_array(NINTH_NULLIFIER_ACCOUNT);
+    let ninth_account2 = Address::new_from_array(NINTH_NULLIFIER2_ACCOUNT);
+    let ninth: Spend = (&NINTH_A, &NINTH_B, &NINTH_C, &NINTH_NULLIFIER, &NINTH_OUT1, &NINTH_OUT2, &NINTH_ROOT, ninth_account);
+    let join_tokens = |amount: u64, nullifier2: &[u8; 32], nullifier2_account: Address| {
+        let mut data = join_data(ninth, amount, &NO_RING, nullifier2);
+        data[0] = 4;
+        Instruction {
+            program_id,
+            accounts: token_join_accounts(token_recipient, ninth.7, nullifier2_account, pool_authority, vault, token_mint, SPL_TOKEN_ID),
+            data,
+        }
+    };
+    refused_with(send(&mut svm, spend_tokens(token_recipient, ninth, TOKEN_LEFT)), 7, "a join of tokens with its second note left out");
+    let c_token_join = send(&mut svm, join_tokens(TOKEN_LEFT, &NINTH_NULLIFIER2, ninth_account2)).expect("the join of tokens failed").compute_units_consumed;
+    assert_eq!(token_balance(&svm, &token_recipient), TOKEN_AMOUNT);
+    assert_eq!(token_balance(&svm, &vault), 0);
+    assert!(spent(&svm, &ninth_account) && spent(&svm, &ninth_account2));
+    assert_eq!(root(&svm), ROOT_AFTER_NINTH);
+    refused_with(send(&mut svm, join_tokens(TOKEN_LEFT, &NINTH_NULLIFIER2, ninth_account2)), 8, "the join of tokens a second time");
+
     println!(
-        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={}, token deposit={}, token withdraw={} (SOL and tokens, any amount, private transfers, rings, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
-        so.len(), c_init, c_deposit, c_withdraw, c_transfer, c_token_deposit, c_token_withdraw
+        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={}, token deposit={}, token withdraw={}, join={}, token join={} (SOL and tokens, any amount, joins, private transfers, rings, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
+        so.len(), c_init, c_deposit, c_withdraw, c_transfer, c_token_deposit, c_token_withdraw, c_join, c_token_join
     );
     println!(
         "[PASS] TimelockRing | .so = {:>6} B | CUs: init={}, spend through the ring={}, token spend through the ring={} (a ring's notes move only when its authority signs, from its slot on)",

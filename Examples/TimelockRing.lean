@@ -15,7 +15,8 @@
   "ring", the config's address and one byte the config keeps, so each config is its own ring.
   A spend through the ring carries the pool's own instruction data, unchanged, and the pool's
   own accounts in the pool's order, for a note of SOL or of a token alike. The pool checks
-  the proof as it does for any spend. Before the slot, the ring makes no call and the
+  the proof as it does for any spend. Each of the pool's accounts is passed once, so a
+  spend of one note through a ring puts an account of its own in the second nullifier's place. Before the slot, the ring makes no call and the
   authority does not sign, so no note of the ring can be spent, privately or otherwise.
 
   The config's two values are written once and never change. As with a token's mint, the
@@ -57,7 +58,7 @@ abbrev errLocked : UInt64 := Err.custom 20
 abbrev errClock  : UInt64 := Err.custom 21
 
 /-- The most accounts of the pool's a spend through the ring passes on. A spend of tokens has
-    nine. -/
+    ten. -/
 abbrev maxForwarded : UInt64 := 12
 
 /-- The config account is this program's, of the config's size and passed once. -/
