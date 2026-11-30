@@ -41,7 +41,7 @@ import Examples.ShieldedPool
 open LeanSVM
 open LeanSVM.CPI (bind_ok_elim)
 open Examples.PrivateSpend (require_ok)
-open Examples.ShieldedPool (SameKey pubkeyEq_spec readDataU64_ok dataLen_ok)
+open Examples.ShieldedPool (SameKey pubkeyEq_spec readDataU64_ok dataLen_ok StackHoldsClock)
 
 namespace Examples.TimelockRing
 
@@ -58,7 +58,7 @@ abbrev errLocked : UInt64 := Err.custom 20
 abbrev errClock  : UInt64 := Err.custom 21
 
 /-- The most accounts of the pool's a spend through the ring passes on. A spend of tokens has
-    ten. -/
+    eleven. -/
 abbrev maxForwarded : UInt64 := 12
 
 /-- The config account is this program's, of the config's size and passed once. -/
@@ -197,11 +197,6 @@ theorem requireConfig_ok {config progId : Ptr} {s s' : SvmState}
   have e4 : s4 = s3 := dataLen_ok hLen
   have e5 : s' = s4 := (require_ok h4).2
   rw [e5, e4, e3, e2, e1]
-
-/-- The stack pointer is where a buffer of 40 bytes below it is a place the clock can be
-    written. The runtime puts the stack at 0x200000000, far inside this. -/
-def StackHoldsClock (s : SvmState) : Prop :=
-  s.stackSp - 40 ≠ 0 ∧ s.stackSp - 40 ≤ 0xFFFFFFFFFFFFFFD7
 
 /-- **THEOREM (`requireUnlocked_ok`)**: the ring's gate opens only if the clock's slot has
     reached the slot the config account holds. -/

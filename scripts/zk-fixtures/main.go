@@ -31,9 +31,11 @@
 //     spend). The second nullifier is zero when one note is spent. With nothing paid out it is a
 //     private transfer: the chain sees nullifiers and two leaves, and no amount.
 //
-//     What goes with the spend is the two new notes, encrypted to their holders, as one number:
-//     their SHA-256 with its first byte cleared. The proof is bound to it, so nobody can swap
-//     them on the way.
+//     What goes with the spend is the two new notes, encrypted to their holders, the fee of
+//     whoever carries the spend to the chain, the account that fee is paid to, and the slot
+//     after which the spend is no longer good, as one number: their SHA-256 with its first byte
+//     cleared. The proof is bound to it, so whoever carries the spend can change none of them.
+//     The amount paid, in the public input, is what the recipient gets and the fee together.
 //
 //     A note can belong to a ring: a program that decides when its notes move. The ring is in
 //     the leaf, and the ring of the notes spent and the ring of the two new notes are in the
@@ -63,6 +65,7 @@ import (
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"os"
@@ -434,9 +437,9 @@ func programAddress(programID []byte, seeds ...[]byte) ([]byte, bool) {
 }
 
 // findProgramAddress is the address the seeds derive for the program with the highest last seed
-// that gives one, as the runtime finds it.
+// that gives one, as the runtime finds it: it tries 255 down to 1 and never 0.
 func findProgramAddress(programID []byte, seeds ...[]byte) ([]byte, byte) {
-	for bump := 255; bump >= 0; bump-- {
+	for bump := 255; bump >= 1; bump-- {
 		if address, ok := programAddress(programID, append(append([][]byte{}, seeds...), []byte{byte(bump)})...); ok {
 			return address, byte(bump)
 		}
@@ -547,10 +550,27 @@ func (h wallet) open(sealed []byte, leaf, ring, asset *big.Int) (note, bool) {
 	return n, n.leaf().Cmp(leaf) == 0
 }
 
-// with is what goes with a spend as one number: the SHA-256 of the two sealed notes, with its
-// first byte cleared so that it is below the field's modulus.
-func with(sealed1, sealed2 []byte) *big.Int {
-	sum := sha256.Sum256(append(append([]byte{}, sealed1...), sealed2...))
+// carried is what a spend says about being carried to the chain by someone else: their fee, the
+// account it is paid to, and the last slot the spend is good in.
+type carried struct {
+	fee     *big.Int
+	relayer []byte
+	expiry  uint64
+}
+
+// noExpiry is the expiry of a spend that is good in any slot.
+const noExpiry = ^uint64(0)
+
+// with is what goes with a spend as one number: the SHA-256 of the two sealed notes, the fee,
+// the expiry and the relayer's address, with its first byte cleared so that it is below the
+// field's modulus. The fee and the expiry are eight bytes each, least significant first, as the
+// instruction carries them.
+func with(sealed1, sealed2 []byte, c carried) *big.Int {
+	data := append(append([]byte{}, sealed1...), sealed2...)
+	data = binary.LittleEndian.AppendUint64(data, c.fee.Uint64())
+	data = binary.LittleEndian.AppendUint64(data, c.expiry)
+	data = append(data, c.relayer...)
+	sum := sha256.Sum256(data)
 	sum[0] = 0
 	return new(big.Int).SetBytes(sum[:])
 }
@@ -658,10 +678,10 @@ func run(root string) error {
 		out1, out2 note
 	}
 	// build proves one spend against the tree as it is now. The instruction names that root, and
-	// the pool takes it for as long as it is one of the last roots it has had. The first new note
-	// is of out1Amount for to1, and the second is of the rest for to2. With other, it joins two
-	// notes.
-	build := func(name string, in note, paid, out1Amount *big.Int, to1, to2 wallet, payee []byte, outRing *big.Int, other *note) (*built, error) {
+	// the pool takes it for as long as it is one of the last roots it has had. The payee gets
+	// paid, and whoever carries the spend gets c.fee. The first new note is of out1Amount for
+	// to1, and the second is of the rest for to2. With other, it joins two notes.
+	build := func(name string, in note, paid, out1Amount *big.Int, to1, to2 wallet, payee []byte, outRing *big.Int, other *note, c carried) (*built, error) {
 		treeRoot, path := t.rootAndPath(in.index)
 		spent := in.nullifier()
 		// With no second note, the circuit is given a note of nothing whose secret is another one.
@@ -679,7 +699,9 @@ func run(root string) error {
 		}
 		_, path2 := t.rootAndPath(second.index)
 		out1 := newNote(to1, out1Amount, outRing, in.asset)
-		out2 := newNote(to2, new(big.Int).Sub(new(big.Int).Sub(new(big.Int).Add(in.amount, second.amount), paid), out1Amount), outRing, in.asset)
+		// What leaves the pool is what the payee gets and the fee. The circuit sees it as one amount.
+		leaves := new(big.Int).Add(paid, c.fee)
+		out2 := newNote(to2, new(big.Int).Sub(new(big.Int).Sub(new(big.Int).Add(in.amount, second.amount), leaves), out1Amount), outRing, in.asset)
 		sealed1, sealed2 := out1.seal(), out2.seal()
 		for _, made := range []struct {
 			n      note
@@ -689,11 +711,11 @@ func run(root string) error {
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
 		}
-		goesWith := with(sealed1, sealed2)
+		goesWith := with(sealed1, sealed2, c)
 		toHi := new(big.Int).SetBytes(payee[:16])
 		toLo := new(big.Int).SetBytes(payee[16:])
 		proof, err := pool.prove(name, &Transact{
-			PublicHash:  hash(treeRoot, spent, spent2, out1.leaf(), out2.leaf(), paid, toHi, toLo, in.ring, outRing, in.asset, goesWith),
+			PublicHash:  hash(treeRoot, spent, spent2, out1.leaf(), out2.leaf(), leaves, toHi, toLo, in.ring, outRing, in.asset, goesWith),
 			Secret:      in.holder.secret,
 			Blinding:    in.blinding,
 			Amount:      in.amount,
@@ -705,7 +727,7 @@ func run(root string) error {
 			Amount2:     second.amount,
 			Index2:      second.index,
 			Path2:       path2,
-			Paid:        paid,
+			Paid:        leaves,
 			OutAmount1:  out1Amount,
 			OutOwner1:   out1.owner(),
 			OutOwner2:   out2.owner(),
@@ -728,7 +750,10 @@ func run(root string) error {
 				"/// The first new note's leaf.\n" + rustBytes(name+"_OUT1", field(out1.leaf())) +
 				"/// The second new note's leaf.\n" + rustBytes(name+"_OUT2", field(out2.leaf())) +
 				"/// The root it was proved against.\n" + rustBytes(name+"_ROOT", field(treeRoot)) +
-				"/// The two new notes, each encrypted to its holder.\n" + rustBytes(name+"_NOTES", append(append([]byte{}, sealed1...), sealed2...)),
+				"/// The two new notes, each encrypted to its holder.\n" + rustBytes(name+"_NOTES", append(append([]byte{}, sealed1...), sealed2...)) +
+				"/// The fee of whoever carries it to the chain.\n" + rustAmount(name+"_FEE", c.fee) +
+				"/// The account that fee is paid to.\n" + rustBytes(name+"_RELAYER", c.relayer) +
+				fmt.Sprintf("/// The last slot it is good in.\npub const %s_EXPIRY: u64 = %d;\n", name, c.expiry),
 			out1: out1, out2: out2,
 		}, nil
 	}
@@ -738,6 +763,10 @@ func run(root string) error {
 		b.out2.index = t.add(b.out2.leaf())
 	}
 
+	// Most spends here pay no fee and are good in any slot. The account a fee would go to is
+	// still named, and the proof is bound to it.
+	relayer := address(0xd0)
+	free := carried{fee: zero, relayer: relayer, expiry: noExpiry}
 	withdrawn := lamports("3560000000")
 	sent := lamports("2000000000")
 	if _, err := deposit("OTHER", "Someone else's deposit, at leaf 0: 5 SOL.", other, lamports("5000000000"), zero, zero); err != nil {
@@ -753,7 +782,7 @@ func run(root string) error {
 	kept := new(big.Int).Sub(left, sent)
 	// The first spend, a withdrawal: 3.56 SOL of the 12.45 SOL note is paid out. The 8.89 SOL
 	// left goes to a new note of the holder's, and a note of nothing beside it.
-	first, err := build("FIRST", holderNote, withdrawn, left, holder, holder, recipient, zero, nil)
+	first, err := build("FIRST", holderNote, withdrawn, left, holder, holder, recipient, zero, nil, free)
 	if err != nil {
 		return err
 	}
@@ -767,14 +796,17 @@ func run(root string) error {
 	rootAfterFirst := t.root()
 	// The second, a private transfer: nothing is paid out. 2 SOL of the 8.89 SOL note goes to a
 	// note for the friend's address, and 6.89 SOL stays with the holder.
-	second, err := build("SECOND", first.out1, zero, sent, friend, holder, recipient, zero, nil)
+	second, err := build("SECOND", first.out1, zero, sent, friend, holder, recipient, zero, nil, free)
 	if err != nil {
 		return err
 	}
 	land(second)
 	rootAfterSecond := t.root()
-	// The third: the friend withdraws all of their 2 SOL to their own address.
-	third, err := build("THIRD", second.out1, sent, zero, friend, friend, friendAddress, zero, nil)
+	// The third: the friend takes their 2 SOL out to their own address, and has no SOL to send a
+	// transaction with. Someone else carries the spend to the chain for a fee of 0.005 SOL out
+	// of the note, and has until slot 3,000 to do it.
+	relayed := carried{fee: lamports("5000000"), relayer: relayer, expiry: 3000}
+	third, err := build("THIRD", second.out1, new(big.Int).Sub(sent, relayed.fee), zero, friend, friend, friendAddress, zero, nil, relayed)
 	if err != nil {
 		return err
 	}
@@ -796,7 +828,7 @@ func run(root string) error {
 		return err
 	}
 	rootAfterLocked := t.root()
-	fourth, err := build("FOURTH", lockedNote, lockedNote.amount, zero, locked, locked, recipient, zero, nil)
+	fourth, err := build("FOURTH", lockedNote, lockedNote.amount, zero, locked, locked, recipient, zero, nil, free)
 	if err != nil {
 		return err
 	}
@@ -805,7 +837,9 @@ func run(root string) error {
 
 	// Tokens. A token's notes carry its asset, the hash of its mint's address. Someone deposits
 	// 250.75 of a token with six decimals and withdraws 100.25 of it to a token account. Then the
-	// 150.5 left is split between two notes for the same address, with nothing paid out.
+	// 150.25 left is split between two notes for the same address, with nothing paid out. The
+	// withdrawal is carried by someone else, for a fee of 0.25 of the token to a token account of
+	// theirs.
 	tokenMint := address(0x80)
 	tokenRecipient := address(0x90)
 	tokenPaid := lamports("100250000")
@@ -813,15 +847,16 @@ func run(root string) error {
 	if err != nil {
 		return err
 	}
-	tokenLeft := new(big.Int).Sub(tokenNote.amount, tokenPaid)
+	tokenRelayed := carried{fee: lamports("250000"), relayer: address(0xe0), expiry: noExpiry}
+	tokenLeft := new(big.Int).Sub(new(big.Int).Sub(tokenNote.amount, tokenPaid), tokenRelayed.fee)
 	rootAfterTokenDeposit := t.root()
-	fifth, err := build("FIFTH", tokenNote, tokenPaid, tokenLeft, tokenHolder, tokenHolder, tokenRecipient, zero, nil)
+	fifth, err := build("FIFTH", tokenNote, tokenPaid, tokenLeft, tokenHolder, tokenHolder, tokenRecipient, zero, nil, tokenRelayed)
 	if err != nil {
 		return err
 	}
 	land(fifth)
 	rootAfterFifth := t.root()
-	sixth, err := build("SIXTH", fifth.out1, zero, lamports("50500000"), tokenHolder, tokenHolder, tokenRecipient, zero, nil)
+	sixth, err := build("SIXTH", fifth.out1, zero, lamports("50250000"), tokenHolder, tokenHolder, tokenRecipient, zero, nil, free)
 	if err != nil {
 		return err
 	}
@@ -837,7 +872,7 @@ func run(root string) error {
 		return err
 	}
 	rootAfterToken22Deposit := t.root()
-	seventh, err := build("SEVENTH", token22Note, token22Note.amount, zero, token22Holder, token22Holder, token22Recipient, zero, nil)
+	seventh, err := build("SEVENTH", token22Note, token22Note.amount, zero, token22Holder, token22Holder, token22Recipient, zero, nil, free)
 	if err != nil {
 		return err
 	}
@@ -853,14 +888,14 @@ func run(root string) error {
 	}
 	rootAfterJoinDeposit := t.root()
 	joined := new(big.Int).Add(kept, joinNote.amount)
-	eighth, err := build("EIGHTH", second.out2, joined, zero, holder, holder, recipient, zero, &joinNote)
+	eighth, err := build("EIGHTH", second.out2, joined, zero, holder, holder, recipient, zero, &joinNote, free)
 	if err != nil {
 		return err
 	}
 	land(eighth)
 	rootAfterEighth := t.root()
-	// The two token notes of the sixth spend, 50.5 and 100, joined and paid out together.
-	ninth, err := build("NINTH", sixth.out1, tokenLeft, zero, tokenHolder, tokenHolder, tokenRecipient, zero, &sixth.out2)
+	// The two token notes of the sixth spend, 50.25 and 100, joined and paid out together.
+	ninth, err := build("NINTH", sixth.out1, tokenLeft, zero, tokenHolder, tokenHolder, tokenRecipient, zero, &sixth.out2, free)
 	if err != nil {
 		return err
 	}
@@ -892,7 +927,7 @@ func run(root string) error {
 				"/// What the holder keeps: 6.89 SOL.\n"+rustAmount("KEPT", kept)+
 				"\n// The first spend: a withdrawal of 3.56 SOL to RECIPIENT.\n"+first.text+
 				"\n// The second spend: a private transfer, nothing paid out.\n"+second.text+
-				"\n// The third spend: the friend withdraws their 2 SOL to FRIEND.\n"+third.text+
+				"\n// The third spend: the friend takes their 2 SOL out to FRIEND, carried by someone else for THIRD_FEE.\n"+third.text+
 				"\n// The ring, and the fourth spend, which takes its 4 SOL out.\n"+
 				"/// Examples.TimelockRing's address.\n"+rustBytes("TIMELOCK_PROGRAM_ID", timelockID)+
 				"/// The ring's config account.\n"+rustBytes("TIMELOCK_CONFIG", config)+
@@ -904,9 +939,9 @@ func run(root string) error {
 				"/// The mint's address.\n"+rustBytes("TOKEN_MINT", tokenMint)+
 				"/// The token account the withdrawal pays.\n"+rustBytes("TOKEN_RECIPIENT", tokenRecipient)+
 				"/// The fifth spend pays out 100.25 of the 250.75.\n"+rustAmount("TOKEN_PAID", tokenPaid)+
-				"/// What is left in the holder's new note: 150.5.\n"+rustAmount("TOKEN_LEFT", tokenLeft)+
+				"/// What is left in the holder's new note after the fee of 0.25: 150.25.\n"+rustAmount("TOKEN_LEFT", tokenLeft)+
 				fifth.text+
-				"\n// The sixth spend: the 150.5 split between two notes for one address, nothing paid out.\n"+sixth.text+
+				"\n// The sixth spend: the 150.25 split between two notes for one address, nothing paid out.\n"+sixth.text+
 				"\n// A token of the Token-2022 program, with nine decimals, deposited into the ring.\n"+
 				"/// The mint's address.\n"+rustBytes("TOKEN22_MINT", token22Mint)+
 				"/// The token account the withdrawal pays.\n"+rustBytes("TOKEN22_RECIPIENT", token22Recipient)+

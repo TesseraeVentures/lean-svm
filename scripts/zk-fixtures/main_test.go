@@ -60,20 +60,32 @@ func TestTwoNotesForOneAddressAreTwoNotes(t *testing.T) {
 	}
 }
 
-// What goes with a spend is below the field's modulus and changes with either note.
-func TestWhatGoesWithASpendIsBoundToBothNotes(t *testing.T) {
+// What goes with a spend is below the field's modulus, and changes with either note and with
+// each thing the spend says about being carried.
+func TestWhatGoesWithASpendIsBoundToAllOfIt(t *testing.T) {
 	one, two := make([]byte, sealedLen), make([]byte, sealedLen)
-	base := with(one, two)
+	c := carried{fee: big.NewInt(5_000_000), relayer: make([]byte, 32), expiry: 3000}
+	base := with(one, two, c)
 	if base.BitLen() > 248 {
 		t.Fatal("it does not fit the field")
 	}
 	one[0] = 1
-	if with(one, two).Cmp(base) == 0 {
+	if with(one, two, c).Cmp(base) == 0 {
 		t.Fatal("it does not change with the first note")
 	}
 	one[0], two[sealedLen-1] = 0, 1
-	if with(one, two).Cmp(base) == 0 {
+	if with(one, two, c).Cmp(base) == 0 {
 		t.Fatal("it does not change with the second note")
+	}
+	two[sealedLen-1] = 0
+	// Nor can whoever carries the spend raise their fee, name another account, or take longer.
+	more := carried{fee: big.NewInt(5_000_001), relayer: c.relayer, expiry: c.expiry}
+	other := carried{fee: c.fee, relayer: append([]byte{1}, make([]byte, 31)...), expiry: c.expiry}
+	later := carried{fee: c.fee, relayer: c.relayer, expiry: 3001}
+	for what, changed := range map[string]carried{"the fee": more, "the relayer": other, "the expiry": later} {
+		if with(one, two, changed).Cmp(base) == 0 {
+			t.Fatalf("it does not change with %s", what)
+		}
 	}
 }
 

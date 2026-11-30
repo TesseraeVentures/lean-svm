@@ -20,6 +20,13 @@
   read the sealed notes. A spend's proof is bound to them, through their SHA-256, so they
   cannot be swapped on the way.
 
+  **Someone else can carry a spend to the chain.** A holder with no SOL cannot send a
+  transaction. A spend names a fee, the account it is paid to and the last slot it is good in,
+  and the proof is bound to all three. Whoever sends the transaction pays for it and for the
+  nullifiers' accounts, the fee comes out of the note in the note's own asset, and after that
+  slot the program refuses the spend, so it cannot be held back and used later. The amount in
+  the proof is what the recipient gets and the fee together.
+
   **Assets.** A note is of one asset: zero for SOL, and for a token Poseidon of the two halves
   of its mint's address. Tokens of the SPL Token program and of Token-2022 go in and out the
   same way. The proof says that the two new notes are of the asset of the note spent, and the
@@ -75,8 +82,9 @@
                       the nullifier's account (writable),                     + two new leaves (32 each) + amount paid (u64)
                       the second nullifier's account (writable),              + the root the proof is for (32)
                       payer (signer, writable), system,                       + the ring of the new notes (32)
-                      and for a ringed note the ring's authority (signer)]    + the second nullifier (32), or zeros
-                                                                              + the two new notes, sealed (88 each)
+                      the account the fee is paid to (writable),              + the second nullifier (32), or zeros
+                      and for a ringed note the ring's authority (signer)]    + the two new notes, sealed (88 each)
+                                                                              + the fee (u64) + the last slot (u64)
     3 deposit tokens [depositor (signer), pool (writable),                  as for 1
                       the depositor's token account (writable),
                       the pool's token account (writable), mint,
@@ -87,6 +95,7 @@
                       payer (signer, writable), system,
                       the pool's token account (writable),
                       the pool's authority, mint, token program,
+                      the token account the fee is paid to (writable),
                       and for a ringed note the ring's authority (signer)]
 
   The payer funds each nullifier's account, 890,880 lamports of rent for an account with no
@@ -116,7 +125,8 @@
     note a tag that lets its holder skip the others quickly.
   - Nothing checks that a sealed note is the note beside it. Whoever seals a wrong one loses
     what they sent, and nobody else does.
-  - No fee and no relayer.
+  - The account a fee is paid to is passed once, so it is not the payer's own. It is named and
+    bound even when the fee is nothing.
   - The key is for this example only (`Examples.ShieldedPoolKey`).
 -/
 import LeanSVM
@@ -153,9 +163,15 @@ abbrev nullifierTag  : UInt32 := 0x6c6c756e
 abbrev sealedLen : UInt64 := 88
 /-- A deposit's data: its first byte, the amount, the owner, the ring and one sealed note. -/
 abbrev depositLen : UInt64 := 161
-/-- A spend's data: 329 bytes of proof and public values, and two sealed notes from there on. -/
-abbrev spendLen : UInt64 := 505
+/-- A spend's data: 329 bytes of proof and public values, two sealed notes, the fee and the last
+    slot the spend is good in. -/
+abbrev spendLen  : UInt64 := 521
 abbrev offSealed : UInt64 := 329
+abbrev offFee    : UInt64 := 505
+abbrev offExpiry : UInt64 := 513
+/-- What goes with a spend in its data, hashed with the fee's account: the two sealed notes, the
+    fee and the last slot, 192 bytes from `offSealed` on. -/
+abbrev attachedLen : UInt64 := 192
 /-- The rent of an account with no data, which a nullifier's account holds. -/
 abbrev nullifierRent : UInt64 := 890880
 
@@ -167,6 +183,7 @@ abbrev errAmount    : UInt64 := Err.custom 11
 abbrev errRoot      : UInt64 := Err.custom 12
 abbrev errVault     : UInt64 := Err.custom 13
 abbrev errNullifierAccount : UInt64 := Err.custom 14
+abbrev errExpired   : UInt64 := Err.custom 15
 
 /-- The pool account is this program's, writable, of the pool's size and passed once. -/
 @[noinline] def requirePool (pool progId : Ptr) : SolanaM Unit := do
@@ -531,23 +548,35 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
 
 /-! ### Spend -/
 
-/-- The two sealed notes of a spend as one field element at `dst`: their SHA-256, with its first
-    byte cleared so that it is below the field's modulus. The proof is bound to it, so the notes
-    a spend carries are the ones its maker sealed. -/
-@[noinline] def hashSealedNotes (sealed dst : Ptr) : SolanaM Unit := do
-  let slice ← stackAlloc 16
-  storeU64 slice 0 sealed
-  storeU64 slice 8 (2 * sealedLen)
-  let rc ← sha256 slice 1 dst
+/-- What goes with a spend, as one field element at `dst`: the SHA-256 of the two sealed notes,
+    the fee, the last slot and the address of the fee's account, with its first byte cleared so
+    that it is below the field's modulus. The proof is bound to it, so whoever carries a spend to
+    the chain can change none of them. -/
+@[noinline] def hashAttached (attached relayer dst : Ptr) : SolanaM Unit := do
+  let slices ← stackAlloc 32
+  storeU64 slices 0 attached
+  storeU64 slices 8 attachedLen
+  storeU64 slices 16 (AccountView.keyPtr relayer)
+  storeU64 slices 24 32
+  let rc ← sha256 slices 2 dst
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
   storeU8 dst 0 0
 
+/-- The spend is still good: the clock's slot is not past the last slot it names. -/
+@[noinline] def requireNotExpired (expiry : UInt64) : SolanaM Unit := do
+  let clock ← stackAlloc 40
+  let rc ← getClock clock
+  SolanaM.require (rc == 0) errExpired
+  let now ← loadU64 clock 0
+  SolanaM.require (now <= expiry) errExpired
+
 /-- Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf, amount paid,
-    recipient, ring of the notes spent, ring of the new notes, asset, the sealed notes' hash),
-    written where the multiplication reads its scalar. An address is 32 bytes and a field element is a little
+    recipient, ring of the notes spent, ring of the new notes, asset, what goes with the spend),
+    written where the multiplication reads its scalar. The amount paid is what the recipient
+    gets and the fee together. An address is 32 bytes and a field element is a little
     less, so the recipient goes in as two halves of 16 bytes, each a 32-byte big-endian number. -/
 @[noinline] def hashPublicInput
-    (root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset sealedHash mulIn : UInt64) :
+    (root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset attachedHash mulIn : UInt64) :
     SolanaM Unit := do
   let buf ← stackAlloc 96
   let key := AccountView.keyPtr recipient
@@ -587,7 +616,7 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 vals 152 32
   storeU64 vals 160 asset
   storeU64 vals 168 32
-  storeU64 vals 176 sealedHash
+  storeU64 vals 176 attachedHash
   storeU64 vals 184 32
   let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 12 (mulIn + 64)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
@@ -596,31 +625,37 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
     second one with the second nullifier unless that is zero, in the ring `inRing` and of the
     asset `asset`. Their amounts are `amount` and the amounts of the two new leaves together,
     which are in the ring `outRing` and of the same asset, for this recipient, and it was made
-    for the two sealed notes at `sealed`. -/
+    for what goes with the spend at `attached` and for this account for the fee. -/
 @[noinline] def verifySpend
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed : UInt64) :
+    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached relayer : UInt64) :
     SolanaM Unit := do
   let pairing ← stackAlloc 768
   let mulIn ← stackAlloc 96
   let addIn ← stackAlloc 128
-  let sealedHash ← stackAlloc 32
+  let attachedHash ← stackAlloc 32
   Examples.ShieldedPoolKey.write pairing mulIn addIn
-  hashSealedNotes sealed sealedHash
-  hashPublicInput root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset sealedHash mulIn
+  hashAttached attached relayer attachedHash
+  hashPublicInput root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset attachedHash mulIn
   Examples.PrivateSpend.loadProof proof pairing
   Examples.PrivateSpend.prepareInput pairing mulIn addIn
   Examples.PrivateSpend.checkPairing pairing
 
-/-- Write the two balances the spend worked out at its start. -/
-@[noinline] def settleSpend (pool recipient newPool newTo : UInt64) : SolanaM Unit := do
+/-- Pay the fee to its account, as that account's balance is now, and then write the two balances
+    the spend worked out at its start, last. -/
+@[noinline] def settleSpend (pool recipient relayer newPool newTo fee : UInt64) : SolanaM Unit := do
+  let feeBal ← AccountView.lamports relayer
+  let newFeeBal ← checkedAdd64 feeBal fee
+  AccountView.setLamports relayer newFeeBal
   AccountView.setLamports pool newPool
   AccountView.setLamports recipient newTo
 
-/-- A spend of SOL. What it will pay is worked out from the two balances as they are before the proof
-    is looked at, and written last, after the proof is accepted, the two new notes have joined
-    the tree and the nullifier's account is marked. So the payment does not depend on anything
-    those steps do in between. -/
-def spendWith (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) : SolanaM Unit := do
+/-- A spend of SOL. What leaves the pool is what the recipient gets and the fee. The pool's
+    balance and the recipient's are worked out from what they are before the proof is looked
+    at, and written last, after the proof is accepted, the two new notes have joined the tree
+    and the nullifiers' accounts are marked. So the payment does not depend on anything those
+    steps do in between. -/
+def spendWith (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) :
+    SolanaM Unit := do
   SolanaM.require (ixLen == spendLen) Err.invalidInstructionData
   requirePool pool progId
   AccountView.requireNonDup recipient
@@ -634,23 +669,28 @@ def spendWith (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset 
   let signed ← AccountView.isSigner payer
   SolanaM.require signed Err.missingRequiredSignature
   CPI.checkSystemProg sysProg
+  AccountView.requireNonDup relayer
   let rootCount ← AccountView.readDataU64 pool offRootCount
   requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233) rootCount
   let amount ← rawLoadU64 (ix + 225)
+  let fee ← rawLoadU64 (ix + offFee)
+  let total ← checkedAdd64 amount fee
   let poolBal ← AccountView.lamports pool
-  let newPool ← checkedSub64 poolBal amount Err.insufficientFunds
+  let newPool ← checkedSub64 poolBal total Err.insufficientFunds
   let toBal ← AccountView.lamports recipient
   let newTo ← checkedAdd64 toBal amount
-  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) amount inRing
-    (ix + 265) asset (ix + offSealed)
+  let expiry ← rawLoadU64 (ix + offExpiry)
+  requireNotExpired expiry
+  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) total inRing
+    (ix + 265) asset (ix + offSealed) relayer
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second
-  settleSpend pool recipient newPool newTo
+  settleSpend pool recipient relayer newPool newTo fee
 
-/-- The accounts of a spend of SOL, in the order the instruction gives them. With a seventh
+/-- The accounts of a spend of SOL, in the order the instruction gives them. With an eighth
     account the notes spent are in that account's ring, and the account must have signed. With
-    six, they are in no ring: the ring is zero, and a proof for a ringed note does not fit. The
+    seven, they are in no ring: the ring is zero, and a proof for a ringed note does not fit. The
     asset is zero, so a proof for a token's note does not fit either. -/
 def handleSpend (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
   let recipient ← AccountView.nextCursor pool
@@ -658,21 +698,23 @@ def handleSpend (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
   let nf2 ← AccountView.nextCursor nf
   let payer ← AccountView.nextCursor nf2
   let sysProg ← AccountView.nextCursor payer
+  let relayer ← AccountView.nextCursor sysProg
   let ring ← stackAlloc 32
   let sol ← stackAlloc 32
   writeZeroField sol
-  if n >= 7 then
-    let authority ← AccountView.nextCursor sysProg
+  if n >= 8 then
+    let authority ← AccountView.nextCursor relayer
     ringOfSigner authority ring
   else
     writeZeroField ring
-  spendWith pool recipient nf nf2 payer sysProg progId ix ixLen ring sol
+  spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen ring sol
 
 /-- Everything a spend of tokens does before it marks its nullifiers' accounts. The asset is
     worked out from the mint account, so the proof is for notes of this token. The recipient is
-    a token account, and its address is the one the proof is bound to. -/
+    a token account, and its address is the one the proof is bound to. The fee is paid in the
+    token, to a token account. -/
 def tokenSpendBefore
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
     (second : Bool) : SolanaM Unit := do
   SolanaM.require (ixLen == spendLen) Err.invalidInstructionData
   requirePool pool progId
@@ -693,26 +735,32 @@ def tokenSpendBefore
   SolanaM.require ours errVault
   let rootCount ← AccountView.readDataU64 pool offRootCount
   requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233) rootCount
+  let expiry ← rawLoadU64 (ix + offExpiry)
+  requireNotExpired expiry
+  AccountView.requireNonDup relayer
   let amount ← rawLoadU64 (ix + 225)
+  let fee ← rawLoadU64 (ix + offFee)
+  let total ← checkedAdd64 amount fee
   let asset ← stackAlloc 32
   hashAddress (AccountView.keyPtr mint) asset
-  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) amount inRing
-    (ix + 265) asset (ix + offSealed)
+  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) total inRing
+    (ix + 265) asset (ix + offSealed) relayer
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   payTokens pool vault mint recipient authority tokProg amount
+  payTokens pool vault mint relayer authority tokProg fee
 
 /-- A spend of tokens. Marking the nullifiers' accounts is its last step, so the state it leaves
     is the one in which the program has just looked that they are marked. -/
 def spendTokenWith
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr) :
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr) :
     SolanaM Unit := do
   let second ← hasSecondNote (ix + 297)
-  tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing
-    second
+  tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen
+    inRing second
   markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second
 
-/-- The accounts of a spend of tokens. With an eleventh account the notes spent are in that
+/-- The accounts of a spend of tokens. With a twelfth account the notes spent are in that
     account's ring. -/
 def handleSpendToken (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
   let recipient ← AccountView.nextCursor pool
@@ -724,13 +772,14 @@ def handleSpendToken (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
   let authority ← AccountView.nextCursor vault
   let mint ← AccountView.nextCursor authority
   let tokProg ← AccountView.nextCursor mint
+  let relayer ← AccountView.nextCursor tokProg
   let ring ← stackAlloc 32
-  if n >= 11 then
-    let ringAuthority ← AccountView.nextCursor tokProg
+  if n >= 12 then
+    let ringAuthority ← AccountView.nextCursor relayer
     ringOfSigner ringAuthority ring
   else
     writeZeroField ring
-  spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen ring
+  spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen ring
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, a0, ix, progId) ← Input.parseIxOnly input
@@ -743,13 +792,13 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     SolanaM.require (n >= 3) Err.notEnoughAccountKeys
     handleDeposit a0 progId ix.ptr ix.len
   else if op == 2 then
-    SolanaM.require (n >= 6) Err.notEnoughAccountKeys
+    SolanaM.require (n >= 7) Err.notEnoughAccountKeys
     handleSpend a0 progId ix.ptr ix.len n
   else if op == 3 then
     SolanaM.require (n >= 6) Err.notEnoughAccountKeys
     handleDepositToken a0 progId ix.ptr ix.len
   else if op == 4 then
-    SolanaM.require (n >= 10) Err.notEnoughAccountKeys
+    SolanaM.require (n >= 11) Err.notEnoughAccountKeys
     handleSpendToken a0 progId ix.ptr ix.len n
   else
     SolanaM.fail Err.invalidInstructionData
@@ -769,10 +818,10 @@ theorem byteSwap64_example : byteSwap64 0x0102030405060708 = 0x0807060504030201 
 /-- **THEOREM (`verifySpend_ok`)**: the proof check succeeds only if the runtime's pairing
     function answered one for the pairing buffer. -/
 theorem verifySpend_ok
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed : UInt64)
+    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached relayer : UInt64)
     (s s' : SvmState)
-    (h : verifySpend root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed s =
-      .ok () s') :
+    (h : verifySpend root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached
+      relayer s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   unfold verifySpend at h
   obtain ⟨pairing, _, _, h1⟩ := bind_ok_elim h
@@ -1094,31 +1143,70 @@ theorem ringOfSigner_ok {authority ring : Ptr} {s s' : SvmState}
   rw [← hSg.1] at hsigned
   simpa using hsigned
 
+/-! ### The clock -/
+
+/-- The stack pointer is where a buffer of 40 bytes below it is a place the clock can be
+    written. The runtime puts the stack at 0x200000000, far inside this. -/
+def StackHoldsClock (s : SvmState) : Prop :=
+  s.stackSp - 40 ≠ 0 ∧ s.stackSp - 40 ≤ 0xFFFFFFFFFFFFFFD7
+
+/-- **THEOREM (`requireNotExpired_ok`)**: a spend passes the clock only if the clock's slot is not
+    past the last slot it names. -/
+theorem requireNotExpired_ok {expiry : UInt64} {s s' : SvmState} (hsp : StackHoldsClock s)
+    (h : requireNotExpired expiry s = .ok () s') : s.slot ≤ expiry := by
+  unfold requireNotExpired at h
+  obtain ⟨clock, s2, hA, h2⟩ := bind_ok_elim h
+  obtain ⟨rc, s3, hC, h3⟩ := bind_ok_elim h2
+  obtain ⟨_, s4, hR, h4⟩ := bind_ok_elim h3
+  obtain ⟨now, s5, hN, h5⟩ := bind_ok_elim h4
+  simp only [stackAlloc, rawStackAlloc, SvmStep.ok.injEq] at hA
+  obtain ⟨hclock, hs2⟩ := hA
+  have h40 : ((40 : UInt64) + 7) &&& 0xFFFFFFFFFFFFFFF8 = 40 := by decide
+  rw [h40] at hclock hs2
+  have hslot : s2.slot = s.slot := by rw [← hs2]
+  obtain ⟨sc, hcall, hread, _⟩ :=
+    (sysGetClock_spec clock s2).2 (by rw [← hclock]; exact hsp.1) (by rw [← hclock]; exact hsp.2)
+  simp only [getClock] at hC
+  rw [hcall] at hC
+  simp only [SvmStep.ok.injEq] at hC
+  have e4 : s4 = s3 := (require_ok hR).2
+  simp only [loadU64, rawLoadU64, SvmStep.ok.injEq] at hN
+  have hnow : now = s.slot := by
+    rw [← hN.1, e4, ← hC.2, ← hslot, ← hread]
+    congr 1
+    bv_decide
+  have hle : decide (now ≤ expiry) = true := (require_ok h5).1
+  rw [hnow] at hle
+  exact of_decide_eq_true hle
+
 /-! ### The steps of a spend -/
 
-/-- The steps of a spend that succeeds, with everything before the proof check read from the
-    state the instruction started in: if there is a second note, the nullifiers' accounts,
-    the root, the amount, and the two balances the settlement will write. The theorems below all
-    start here. -/
-theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr}
+/-- The steps of a spend that succeeds, with everything before the clock is read taken from the
+    state the instruction started in: if there is a second note, the nullifiers' accounts, the
+    root, the amount and the fee, the last slot, and the two balances the settlement will write.
+    The theorems below all start here. -/
+theorem spendWith_steps {pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr}
     {s s' : SvmState}
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    ∃ second sv si sj sm,
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    ∃ second se sv si sj sm,
       (second = true ↔ HasSecondNote s (ix + 297)) ∧
       OwnerIsSystem s nf ∧
       (second = true → OwnerIsSystem s nf2) ∧
-      s.readU64 (ix + 225) ≤ s.readU64 (pool + 72) ∧
+      s.readU64 (ix + 225) ≤ s.readU64 (ix + 225) + s.readU64 (ix + offFee) ∧
+      s.readU64 (ix + 225) + s.readU64 (ix + offFee) ≤ s.readU64 (pool + 72) ∧
       s.readU64 (recipient + 72) ≤ s.readU64 (recipient + 72) + s.readU64 (ix + 225) ∧
       requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))) s = .ok () s ∧
+      requireNotExpired (s.readU64 (ix + offExpiry)) s = .ok () se ∧
       verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193)
-        (s.readU64 (ix + 225)) inRing (ix + 265) asset (ix + offSealed) s = .ok () sv ∧
+        (s.readU64 (ix + 225) + s.readU64 (ix + offFee)) inRing (ix + 265) asset (ix + offSealed) relayer
+        se = .ok () sv ∧
       insertLeaf pool (ix + 161) sv = .ok () si ∧
       insertLeaf pool (ix + 193) si = .ok () sj ∧
       markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second sj = .ok () sm ∧
-      settleSpend pool recipient
-        (s.readU64 (pool + 72) - s.readU64 (ix + 225))
-        (s.readU64 (recipient + 72) + s.readU64 (ix + 225)) sm = .ok () s' := by
+      settleSpend pool recipient relayer
+        (s.readU64 (pool + 72) - (s.readU64 (ix + 225) + s.readU64 (ix + offFee)))
+        (s.readU64 (recipient + 72) + s.readU64 (ix + 225)) (s.readU64 (ix + offFee)) sm = .ok () s' := by
   unfold spendWith at h
   obtain ⟨_, s1, hLen, h1⟩ := bind_ok_elim h
   obtain ⟨_, s2, hPool, h2⟩ := bind_ok_elim h1
@@ -1133,14 +1221,19 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inR
   obtain ⟨_, s10, hSg, h10⟩ := bind_ok_elim h9
   obtain ⟨_, s11, hSr, h11⟩ := bind_ok_elim h10
   obtain ⟨_, s12, hSys, h12⟩ := bind_ok_elim h11
-  obtain ⟨rootCount, s13, hRc, h13⟩ := bind_ok_elim h12
+  obtain ⟨_, s12b, hRel, h12b⟩ := bind_ok_elim h12
+  obtain ⟨rootCount, s13, hRc, h13⟩ := bind_ok_elim h12b
   obtain ⟨_, s14, hKnown, h14⟩ := bind_ok_elim h13
   obtain ⟨amount, s15, hAmt, h15⟩ := bind_ok_elim h14
-  obtain ⟨poolBal, s16, hPb, h16⟩ := bind_ok_elim h15
+  obtain ⟨fee, s15b, hFee, h15b⟩ := bind_ok_elim h15
+  obtain ⟨total, s15c, hTot, h15c⟩ := bind_ok_elim h15b
+  obtain ⟨poolBal, s16, hPb, h16⟩ := bind_ok_elim h15c
   obtain ⟨newPool, s17, hSub, h17⟩ := bind_ok_elim h16
   obtain ⟨toBal, s18, hTb, h18⟩ := bind_ok_elim h17
   obtain ⟨newTo, s19, hAdd, h19⟩ := bind_ok_elim h18
-  obtain ⟨_, sv, hVer, h20⟩ := bind_ok_elim h19
+  obtain ⟨expiry, s19b, hExpL, h19b⟩ := bind_ok_elim h19
+  obtain ⟨_, se, hExp, h19c⟩ := bind_ok_elim h19b
+  obtain ⟨_, sv, hVer, h20⟩ := bind_ok_elim h19c
   obtain ⟨_, si, hIns, h21⟩ := bind_ok_elim h20
   obtain ⟨_, sj, hIns2, h22⟩ := bind_ok_elim h21
   obtain ⟨_, sm, hMark, hSettle⟩ := bind_ok_elim h22
@@ -1164,14 +1257,19 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inR
   have e10 : s10 = s9 := isSigner_ok hSg
   have e11 : s11 = s10 := (require_ok hSr).2
   have e12 : s12 = s11 := (CPI.checkSystemProg_sound sysProg s11 s12 hSys).1
-  have hs12 : s12 = s := by rw [e12, e11, e10, e9, e8]
+  have e12b : s12b = s12 := ((AccountView.requireNonDup_ok_iff _ _ _ _).mp hRel).2
+  have hs12 : s12b = s := by rw [e12b, e12, e11, e10, e9, e8]
   rw [hs12] at hRc
   obtain ⟨hrc, e13⟩ := readDataU64_ok hRc
   rw [e13] at hKnown
   have e14 : s14 = s := (requireKnownRoot_ok rootCount.toNat _ _ rootCount s s14 rfl hKnown).1
   rw [e14] at hKnown hAmt
   obtain ⟨hamt, e15⟩ := rawLoadU64_spec hAmt
-  rw [e15] at hPb
+  rw [e15] at hFee
+  obtain ⟨hfee, e15b⟩ := rawLoadU64_spec hFee
+  rw [e15b] at hTot
+  obtain ⟨htot, hnt0, e15c⟩ := checkedAdd64_spec hTot
+  rw [e15c] at hPb
   obtain ⟨hpb, e16⟩ := lamports_spec hPb
   rw [e16] at hSub
   obtain ⟨hge, hnp, e17⟩ := checkedSub64_spec hSub
@@ -1179,14 +1277,20 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inR
   obtain ⟨htb, e18⟩ := lamports_spec hTb
   rw [e18] at hAdd
   obtain ⟨hov, hnt, e19⟩ := checkedAdd64_spec hAdd
-  rw [e19] at hVer
+  rw [e19] at hExpL
+  obtain ⟨hexp, e19b⟩ := rawLoadU64_spec hExpL
+  rw [e19b] at hExp
   subst hamt
+  subst hfee
+  subst hnt0
   subst hrc
   subst hpb
   subst htb
   subst hnp
   subst hnt
-  exact ⟨b, sv, si, sj, sm, hiff, hfresh, hfresh2, hge, hov, hKnown, hVer, hIns, hIns2, hMark, hSettle⟩
+  subst hexp
+  exact ⟨b, se, sv, si, sj, sm, hiff, hfresh, hfresh2, htot, hge, hov, hKnown, hExp, hVer, hIns, hIns2,
+    hMark, hSettle⟩
 
 /-- **THEOREM (`shieldedPool_pays_only_what_the_pairing_accepts`)**: a spend succeeds, and so
     pays, only if the runtime's pairing function answered one for the pairing buffer.
@@ -1194,33 +1298,45 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inR
     Like `Examples.PrivateSpend`'s, it is a statement about the model of `LeanSVM.Runtime`: it
     holds for every pairing function, and does not say what the buffer holds. -/
 theorem shieldedPool_pays_only_what_the_pairing_accepts
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
-  obtain ⟨_, sv, _, _, _, _, _, _, _, _, _, hVer, _⟩ := spendWith_steps h
-  exact verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ s sv hVer
+  obtain ⟨_, se, sv, _, _, _, _, _, _, _, _, _, _, _, hVer, _⟩ := spendWith_steps h
+  exact verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ _ se sv hVer
 
 /-- **THEOREM (`shieldedPool_spends_against_a_recorded_root`)**: a spend succeeds only if the root
     it names is one of the roots the pool holds in its ring, in the state the instruction
     started in. A proof against a root the pool never had is not looked at. -/
 theorem shieldedPool_spends_against_a_recorded_root
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     ∃ p ∈ rootEntries (AccountView.dataPtr pool + offRoots)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233) := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hKnown, _⟩ := spendWith_steps h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hKnown, _⟩ := spendWith_steps h
   exact (requireKnownRoot_ok _ _ _ _ s s rfl hKnown).2
 
 /-- **THEOREM (`shieldedPool_takes_only_unused_nullifier_accounts`)**: a spend succeeds only if,
     in the state the instruction started in, the system program still owns the nullifier's
     account, and the second nullifier's too when the spend joins two notes. -/
 theorem shieldedPool_takes_only_unused_nullifier_accounts
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     OwnerIsSystem s nf ∧ (HasSecondNote s (ix + 297) → OwnerIsSystem s nf2) := by
-  obtain ⟨_, _, _, _, _, hsec, hfresh, hfresh2, _⟩ := spendWith_steps h
+  obtain ⟨_, _, _, _, _, _, hsec, hfresh, hfresh2, _⟩ := spendWith_steps h
   exact ⟨hfresh, fun h2 => hfresh2 (hsec.mpr h2)⟩
+
+/-- **THEOREM (`shieldedPool_spends_only_until_its_last_slot`)**: a spend succeeds only if the
+    clock's slot is not past the last slot it names, which is the eight bytes at 513 of the
+    instruction data. So a spend that someone else carries to the chain cannot be held back and
+    used after that slot. -/
+theorem shieldedPool_spends_only_until_its_last_slot
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (hsp : StackHoldsClock s)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    s.slot ≤ s.readU64 (ix + offExpiry) := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hExp, _⟩ := spendWith_steps h
+  exact requireNotExpired_ok hsp hExp
 
 /-! ### A note is spent once -/
 
@@ -1236,62 +1352,80 @@ theorem setLamports_ok {acc v : UInt64} {s s' : SvmState}
   simp only [AccountView.setLamports, rawStoreU64, SvmStep.ok.injEq, true_and] at h
   exact h.symm
 
-/-- The settlement is the two balances written. -/
-theorem settleSpend_ok {pool recipient newPool newTo : UInt64} {s s' : SvmState}
-    (h : settleSpend pool recipient newPool newTo s = .ok () s') :
-    s' = (s.writeU64 (pool + 72) newPool).writeU64 (recipient + 72) newTo := by
+/-- The settlement is three balances written: the fee's account, as it was when the settlement
+    began and the fee more, and then the pool's and the recipient's as they were worked out. -/
+theorem settleSpend_ok {pool recipient relayer newPool newTo fee : UInt64} {s s' : SvmState}
+    (h : settleSpend pool recipient relayer newPool newTo fee s = .ok () s') :
+    s' = ((s.writeU64 (relayer + 72) (s.readU64 (relayer + 72) + fee)).writeU64 (pool + 72) newPool).writeU64
+      (recipient + 72) newTo := by
   unfold settleSpend at h
-  obtain ⟨_, s1, hp, hr⟩ := bind_ok_elim h
-  have e1 := setLamports_ok hp
-  have e2 := setLamports_ok hr
-  rw [e2, e1]
+  obtain ⟨bal, s1, hB, h1⟩ := bind_ok_elim h
+  obtain ⟨newBal, s2, hA, h2⟩ := bind_ok_elim h1
+  obtain ⟨_, s3, hR, h3⟩ := bind_ok_elim h2
+  obtain ⟨_, s4, hP, hT⟩ := bind_ok_elim h3
+  obtain ⟨hbal, e1⟩ := lamports_spec hB
+  rw [e1] at hA
+  obtain ⟨_, hnew, e2⟩ := checkedAdd64_spec hA
+  rw [e2] at hR
+  have e3 := setLamports_ok hR
+  have e4 := setLamports_ok hP
+  have e5 := setLamports_ok hT
+  rw [e5, e4, e3, hnew, hbal]
 
-/-- The settlement writes two balances, and neither is the owner of an account that comes after
-    the recipient's. The conditions say that addresses do not wrap and that the accounts come in
-    the order the instruction gives them. -/
-theorem settlement_keeps_the_owner (sm : SvmState) (pool recipient acc a b : UInt64)
+/-- The accounts of a spend lie where the runtime puts them: addresses do not wrap, the
+    recipient's account comes after the pool's, the nullifiers' accounts after the recipient's,
+    and the fee's account after those. -/
+def SpendLayout (pool recipient nf nf2 relayer : Ptr) : Prop :=
+  pool ≤ 0x0000FFFFFFFFFFFF ∧ recipient ≤ 0x0000FFFFFFFFFFFF ∧ nf ≤ 0x0000FFFFFFFFFFFF ∧
+  nf2 ≤ 0x0000FFFFFFFFFFFF ∧ relayer ≤ 0x0000FFFFFFFFFFFF ∧
+  pool + 80 ≤ recipient ∧ recipient + 80 ≤ nf ∧ recipient + 80 ≤ nf2 ∧
+  nf + 80 ≤ relayer ∧ nf2 + 80 ≤ relayer
+
+/-- The settlement writes three balances, and none is the owner of an account that lies between
+    the recipient's and the fee's. -/
+theorem settlement_keeps_the_owner (sm : SvmState) (pool recipient relayer acc a b c : UInt64)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : acc ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ acc) :
-    OwnerIsSystem ((sm.writeU64 (pool + 72) a).writeU64 (recipient + 72) b) acc ↔
+    (hn : acc ≤ 0x0000FFFFFFFFFFFF) (hq : relayer ≤ 0x0000FFFFFFFFFFFF)
+    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ acc) (hnq : acc + 80 ≤ relayer) :
+    OwnerIsSystem (((sm.writeU64 (relayer + 72) c).writeU64 (pool + 72) a).writeU64 (recipient + 72) b) acc ↔
       OwnerIsSystem sm acc := by
-  have e40 : ((sm.writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64 (acc + 40) =
-      sm.readU64 (acc + 40) := by
-    rw [read_past, read_past]
+  have e40 : (((sm.writeU64 (relayer + 72) c).writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64
+      (acc + 40) = sm.readU64 (acc + 40) := by
+    rw [read_past, read_past, read_past]
     all_goals bv_decide
-  have e48 : ((sm.writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64 (acc + 48) =
-      sm.readU64 (acc + 48) := by
-    rw [read_past, read_past]
+  have e48 : (((sm.writeU64 (relayer + 72) c).writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64
+      (acc + 48) = sm.readU64 (acc + 48) := by
+    rw [read_past, read_past, read_past]
     all_goals bv_decide
-  have e56 : ((sm.writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64 (acc + 56) =
-      sm.readU64 (acc + 56) := by
-    rw [read_past, read_past]
+  have e56 : (((sm.writeU64 (relayer + 72) c).writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64
+      (acc + 56) = sm.readU64 (acc + 56) := by
+    rw [read_past, read_past, read_past]
     all_goals bv_decide
-  have e64 : ((sm.writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64 (acc + 64) =
-      sm.readU64 (acc + 64) := by
-    rw [read_past, read_past]
+  have e64 : (((sm.writeU64 (relayer + 72) c).writeU64 (pool + 72) a).writeU64 (recipient + 72) b).readU64
+      (acc + 64) = sm.readU64 (acc + 64) := by
+    rw [read_past, read_past, read_past]
     all_goals bv_decide
   unfold OwnerIsSystem
   rw [e40, e48, e56, e64]
 
 /-- **THEOREM (`shieldedPool_spend_marks_the_nullifiers`)**: a spend of SOL that succeeds leaves
     the nullifier's account marked, and the second nullifier's too when it joins two notes: the
-    system program no longer owns them. The settlement writes two balances after the mark, and
-    the conditions say that those are not the accounts' owners. -/
+    system program no longer owns them. The settlement writes three balances after the mark, and
+    the layout says that none of those is the accounts' owners. -/
 theorem shieldedPool_spend_marks_the_nullifiers
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
-    (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : nf ≤ 0x0000FFFFFFFFFFFF) (hn2 : nf2 ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf) (hrn2 : recipient + 80 ≤ nf2)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (hl : SpendLayout pool recipient nf nf2 relayer)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     ¬ OwnerIsSystem s' nf ∧ (HasSecondNote s (ix + 297) → ¬ OwnerIsSystem s' nf2) := by
-  obtain ⟨second, _, _, _, sm, hsec, _, _, _, _, _, _, _, _, hMark, hSettle⟩ := spendWith_steps h
+  obtain ⟨hp, hr, hn, hn2, hq, hpr, hrn, hrn2, hnq, hn2q⟩ := hl
+  obtain ⟨second, _, _, _, _, sm, hsec, _, _, _, _, _, _, _, _, _, _, hMark, hSettle⟩ := spendWith_steps h
   obtain ⟨hmarked, hmarked2⟩ := markSpent_ok hMark
   have e := settleSpend_ok hSettle
   subst e
-  exact ⟨fun hfresh => hmarked ((settlement_keeps_the_owner sm pool recipient nf _ _ hp hr hn hpr hrn).mp hfresh),
+  exact ⟨fun hfresh => hmarked
+      ((settlement_keeps_the_owner sm pool recipient relayer nf _ _ _ hp hr hn hq hpr hrn hnq).mp hfresh),
     fun h2 hfresh => hmarked2 (hsec.mpr h2)
-      ((settlement_keeps_the_owner sm pool recipient nf2 _ _ hp hr hn2 hpr hrn2).mp hfresh)⟩
+      ((settlement_keeps_the_owner sm pool recipient relayer nf2 _ _ _ hp hr hn2 hq hpr hrn2 hn2q).mp hfresh)⟩
 
 /-- **THEOREM (`shieldedPool_no_double_spend`)**: once a spend has taken a nullifier's account, no
     spend that names that account succeeds, whoever it would pay, whatever amount it asks for
@@ -1302,49 +1436,42 @@ theorem shieldedPool_spend_marks_the_nullifiers
     account it owns. That a nullifier has one account and no other rests on the runtime too: the
     program takes only the address the runtime derives from the nullifier
     (`claim_takes_the_derived_account`), and the signed call in `claim` is allowed only for it.
-    Both are tested on LiteSVM, not proved. The conditions say that addresses do not wrap and
-    that the accounts come in the order the instruction gives them. -/
+    Both are tested on LiteSVM, not proved. -/
 theorem shieldedPool_no_double_spend
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr)
-    (recipient' nf2' payer' sysProg' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
-    (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : nf ≤ 0x0000FFFFFFFFFFFF) (hn2 : nf2 ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf) (hrn2 : recipient + 80 ≤ nf2)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    spendWith pool recipient' nf nf2' payer' sysProg' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr)
+    (recipient' nf2' payer' sysProg' relayer' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
+    (hl : SpendLayout pool recipient nf nf2 relayer)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    spendWith pool recipient' nf nf2' payer' sysProg' relayer' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ s s' hp hr hn hn2 hpr hrn hrn2 h).1
-    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ s s' hl h).1
+    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-- **THEOREM (`shieldedPool_no_double_spend_of_a_joined_note`)**: a note spent as the second
     note of a join cannot then be spent as the note of a spend. -/
 theorem shieldedPool_no_double_spend_of_a_joined_note
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr)
-    (recipient' nf2' payer' sysProg' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
-    (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : nf ≤ 0x0000FFFFFFFFFFFF) (hn2 : nf2 ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf) (hrn2 : recipient + 80 ≤ nf2)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr)
+    (recipient' nf2' payer' sysProg' relayer' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
+    (hl : SpendLayout pool recipient nf nf2 relayer)
     (hjoin : HasSecondNote s (ix + 297))
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    spendWith pool recipient' nf2 nf2' payer' sysProg' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    spendWith pool recipient' nf2 nf2' payer' sysProg' relayer' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ s s' hp hr hn hn2 hpr hrn hrn2 h).2 hjoin
-    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ s s' hl h).2 hjoin
+    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-- **THEOREM (`shieldedPool_no_join_of_a_spent_note`)**: and a note that has been spent cannot
     then be the second note of a join. -/
 theorem shieldedPool_no_join_of_a_spent_note
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr)
-    (recipient' nf' payer' sysProg' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
-    (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : nf ≤ 0x0000FFFFFFFFFFFF) (hn2 : nf2 ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf) (hrn2 : recipient + 80 ≤ nf2)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr)
+    (recipient' nf' payer' sysProg' relayer' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
+    (hl : SpendLayout pool recipient nf nf2 relayer)
     (hjoin : HasSecondNote s' (ix' + 297))
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    spendWith pool recipient' nf' nf payer' sysProg' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    spendWith pool recipient' nf' nf payer' sysProg' relayer' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ s s' hp hr hn hn2 hpr hrn hrn2 h).1
-    ((shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).2 hjoin)
+  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ s s' hl h).1
+    ((shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).2 hjoin)
 
 /-! ### Tokens -/
 
@@ -1369,21 +1496,22 @@ theorem requireMint_ok {mint tokProg : Ptr} {s s' : SvmState}
 
 /-- The steps of a spend of tokens before the proof check, read from the state the instruction
     started in: the nullifiers' accounts are unused, the account given as the pool's authority
-    has the address the pool keeps, and the root is one the pool holds. Then the proof check. -/
+    has the address the pool keeps, the root is one the pool holds, and the clock is not past
+    the spend's last slot. Then the proof check. -/
 theorem tokenSpendBefore_steps
-    {pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr}
+    {pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr}
     {second : Bool} {s s' : SvmState}
-    (h : tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing second s = .ok () s') :
+    (h : tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing second s = .ok () s') :
     OwnerIsSystem s nf ∧
     (second = true → OwnerIsSystem s nf2) ∧
     SameKey s (AccountView.keyPtr authority) (AccountView.dataPtr pool + offAuthority) ∧
     (∃ p ∈ rootEntries (AccountView.dataPtr pool + offRoots)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233)) ∧
-    ∃ root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sealed sa sv,
-      verifySpend root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sealed sa =
-        .ok () sv := by
+    (StackHoldsClock s → s.slot ≤ s.readU64 (ix + offExpiry)) ∧
+    ∃ root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset attached relayer' sa sv,
+      verifySpend root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset attached
+        relayer' sa = .ok () sv := by
   unfold tokenSpendBefore at h
   obtain ⟨_, s1, hLen, h1⟩ := bind_ok_elim h
   obtain ⟨_, s2, hPool, h2⟩ := bind_ok_elim h1
@@ -1404,10 +1532,15 @@ theorem tokenSpendBefore_steps
   obtain ⟨_, s17, hOr, h17⟩ := bind_ok_elim h16
   obtain ⟨rootCount, s18, hRc, h18⟩ := bind_ok_elim h17
   obtain ⟨_, s19, hKnown, h19⟩ := bind_ok_elim h18
-  obtain ⟨amount, s20, hAmt, h20⟩ := bind_ok_elim h19
-  obtain ⟨asset, s21, hAlloc, h21⟩ := bind_ok_elim h20
-  obtain ⟨_, s22, hHash, h22⟩ := bind_ok_elim h21
-  obtain ⟨_, sv, hVer, _⟩ := bind_ok_elim h22
+  obtain ⟨expiry, s20, hExpL, h20⟩ := bind_ok_elim h19
+  obtain ⟨_, s21, hExp, h21⟩ := bind_ok_elim h20
+  obtain ⟨_, s22, hRel, h22⟩ := bind_ok_elim h21
+  obtain ⟨amount, s23, hAmt, h23⟩ := bind_ok_elim h22
+  obtain ⟨fee, s24, hFee, h24⟩ := bind_ok_elim h23
+  obtain ⟨total, s25, hTot, h25⟩ := bind_ok_elim h24
+  obtain ⟨asset, s26, hAlloc, h26⟩ := bind_ok_elim h25
+  obtain ⟨_, s27, hHash, h27⟩ := bind_ok_elim h26
+  obtain ⟨_, sv, hVer, _⟩ := bind_ok_elim h27
   have e1 : s1 = s := (require_ok hLen).2
   have e2 : s2 = s1 := requirePool_ok hPool
   have e3 : s3 = s2 := (readDataU64_ok hDone).2
@@ -1438,20 +1571,23 @@ theorem tokenSpendBefore_steps
   obtain ⟨hrc, e18⟩ := readDataU64_ok hRc
   rw [e18] at hKnown
   subst hrc
-  have hknown := (requireKnownRoot_ok _ _ _ _ s s19 rfl hKnown).2
-  exact ⟨hfresh, hfresh2, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, _, sv, hVer⟩
+  obtain ⟨e19, hknown⟩ := requireKnownRoot_ok _ _ _ _ s s19 rfl hKnown
+  rw [e19] at hExpL
+  obtain ⟨hexp, e20⟩ := rawLoadU64_spec hExpL
+  rw [e20] at hExp
+  subst hexp
+  exact ⟨hfresh, hfresh2, hours, hknown, fun hsp => requireNotExpired_ok hsp hExp,
+    _, _, _, _, _, _, _, _, _, _, _, _, _, _, sv, hVer⟩
 
 /-- A spend of tokens is its look for a second note, which changes nothing, then the steps
     before the mark, then the mark. -/
 theorem spendTokenWith_parts
-    {pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr}
+    {pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr}
     {s s' : SvmState}
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
     ∃ second sb,
       (second = true ↔ HasSecondNote s (ix + 297)) ∧
-      tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-        inRing second s = .ok () sb ∧
+      tokenSpendBefore pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing second s = .ok () sb ∧
       markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second sb = .ok () s' := by
   unfold spendTokenWith at h
   obtain ⟨second, s1, hSec, h1⟩ := bind_ok_elim h
@@ -1468,10 +1604,9 @@ theorem spendTokenWith_parts
     tokens succeeds only if, in the state the instruction started in, the system program still
     owns the nullifier's account, and the second nullifier's too when it joins two notes. -/
 theorem shieldedPool_token_spend_takes_only_unused_nullifier_accounts
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
     (s s' : SvmState)
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
     OwnerIsSystem s nf ∧ (HasSecondNote s (ix + 297) → OwnerIsSystem s nf2) := by
   obtain ⟨_, _, hsec, hBefore, _⟩ := spendTokenWith_parts h
   obtain ⟨hfresh, hfresh2, _⟩ := tokenSpendBefore_steps hBefore
@@ -1482,10 +1617,9 @@ theorem shieldedPool_token_spend_takes_only_unused_nullifier_accounts
     notes. Marking is its last step, so this needs no condition on where the accounts lie, and
     it holds whatever the token program did when it was called. -/
 theorem shieldedPool_token_spend_marks_the_nullifiers
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
     (s s' : SvmState)
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
     ¬ OwnerIsSystem s' nf ∧ (HasSecondNote s (ix + 297) → ¬ OwnerIsSystem s' nf2) := by
   obtain ⟨_, _, hsec, _, hMark⟩ := spendTokenWith_parts h
   obtain ⟨hmarked, hmarked2⟩ := markSpent_ok hMark
@@ -1496,85 +1630,89 @@ theorem shieldedPool_token_spend_marks_the_nullifiers
     account keeps, the root it names is one the pool holds, and the runtime's pairing function
     answered one for the pairing buffer. -/
 theorem shieldedPool_token_spend_pays_from_the_pools_authority
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
     (s s' : SvmState)
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
     SameKey s (AccountView.keyPtr authority) (AccountView.dataPtr pool + offAuthority) ∧
     (∃ p ∈ rootEntries (AccountView.dataPtr pool + offRoots)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233)) ∧
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨_, _, _, hBefore, _⟩ := spendTokenWith_parts h
-  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, sa, sv, hVer⟩ := tokenSpendBefore_steps hBefore
-  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ sa sv hVer⟩
+  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, _, _, sa, sv, hVer⟩ :=
+    tokenSpendBefore_steps hBefore
+  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ _ sa sv hVer⟩
+
+/-- **THEOREM (`shieldedPool_token_spend_only_until_its_last_slot`)**: a spend of tokens succeeds
+    only if the clock's slot is not past the last slot it names. -/
+theorem shieldedPool_token_spend_only_until_its_last_slot
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
+    (s s' : SvmState)
+    (hsp : StackHoldsClock s)
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
+    s.slot ≤ s.readU64 (ix + offExpiry) := by
+  obtain ⟨_, _, _, hBefore, _⟩ := spendTokenWith_parts h
+  obtain ⟨_, _, _, _, hexp, _⟩ := tokenSpendBefore_steps hBefore
+  exact hexp hsp
 
 /-- **THEOREM (`shieldedPool_no_double_spend_of_tokens`)**: once a spend of tokens has taken a
     nullifier's account, no spend of tokens that names that account succeeds, whatever token it
     names and whatever proof it carries. -/
 theorem shieldedPool_no_double_spend_of_tokens
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
-    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' ix' ixLen' inRing' : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
+    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' ix' ixLen' inRing' : Ptr)
     (s s' s'' : SvmState)
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
-    spendTokenWith pool recipient' nf nf2' payer' sysProg' vault' authority' mint' tokProg' progId ix' ixLen'
-      inRing' s' ≠ .ok () s'' := by
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
+    spendTokenWith pool recipient' nf nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' progId ix' ixLen' inRing' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).1
-    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).1
+    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-- **THEOREM (`shieldedPool_no_double_spend_of_a_joined_token_note`)**: a token's note spent as
     the second note of a join cannot then be spent as the note of a spend of tokens. -/
 theorem shieldedPool_no_double_spend_of_a_joined_token_note
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
-    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' ix' ixLen' inRing' : Ptr)
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
+    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' ix' ixLen' inRing' : Ptr)
     (s s' s'' : SvmState)
     (hjoin : HasSecondNote s (ix + 297))
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
-    spendTokenWith pool recipient' nf2 nf2' payer' sysProg' vault' authority' mint' tokProg' progId ix' ixLen'
-      inRing' s' ≠ .ok () s'' := by
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
+    spendTokenWith pool recipient' nf2 nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' progId ix' ixLen' inRing' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).2 hjoin
-    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).2 hjoin
+    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-- **THEOREM (`shieldedPool_no_spend_of_sol_after_a_spend_of_tokens`)**: a nullifier's account
     taken by a spend of tokens cannot then be taken by a spend of SOL. A note is spent once,
     whichever instruction spends it. -/
 theorem shieldedPool_no_spend_of_sol_after_a_spend_of_tokens
-    (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
-    (recipient' nf2' payer' sysProg' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
-    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen
-      inRing s = .ok () s') :
-    spendWith pool recipient' nf nf2' payer' sysProg' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
+    (pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing : Ptr)
+    (recipient' nf2' payer' sysProg' relayer' ix' ixLen' inRing' asset' : Ptr) (s s' s'' : SvmState)
+    (h : spendTokenWith pool recipient nf nf2 payer sysProg vault authority mint tokProg relayer progId ix ixLen inRing s = .ok () s') :
+    spendWith pool recipient' nf nf2' payer' sysProg' relayer' progId ix' ixLen' inRing' asset' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).1
-    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_token_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s s' h).1
+    (shieldedPool_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-- **THEOREM (`shieldedPool_no_spend_of_tokens_after_a_spend_of_sol`)**: and the other way
-    round, under the conditions of `shieldedPool_no_double_spend`. -/
+    round, under the layout of `shieldedPool_no_double_spend`. -/
 theorem shieldedPool_no_spend_of_tokens_after_a_spend_of_sol
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr)
-    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' ix' ixLen' inRing' : Ptr)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr)
+    (recipient' nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' ix' ixLen' inRing' : Ptr)
     (s s' s'' : SvmState)
-    (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
-    (hn : nf ≤ 0x0000FFFFFFFFFFFF) (hn2 : nf2 ≤ 0x0000FFFFFFFFFFFF)
-    (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf) (hrn2 : recipient + 80 ≤ nf2)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    spendTokenWith pool recipient' nf nf2' payer' sysProg' vault' authority' mint' tokProg' progId ix' ixLen'
-      inRing' s' ≠ .ok () s'' := by
+    (hl : SpendLayout pool recipient nf nf2 relayer)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    spendTokenWith pool recipient' nf nf2' payer' sysProg' vault' authority' mint' tokProg' relayer' progId ix' ixLen' inRing' s' ≠ .ok () s'' := by
   intro h2
-  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ s s' hp hr hn hn2 hpr hrn hrn2 h).1
-    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
+  exact (shieldedPool_spend_marks_the_nullifiers _ _ _ _ _ _ _ _ _ _ _ _ s s' hl h).1
+    (shieldedPool_token_spend_takes_only_unused_nullifier_accounts _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ s' s'' h2).1
 
 /-! ### A spend moves exactly the amount it names -/
 
-/-- After the settlement the two balances are the ones it was given. -/
-theorem settleSpend_balances {pool recipient newPool newTo : UInt64} {s s' : SvmState}
+/-- After the settlement the pool's balance and the recipient's are the ones it was given. -/
+theorem settleSpend_balances {pool recipient relayer newPool newTo fee : UInt64} {s s' : SvmState}
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (h : settleSpend pool recipient newPool newTo s = .ok () s') :
+    (h : settleSpend pool recipient relayer newPool newTo fee s = .ok () s') :
     s'.readU64 (pool + 72) = newPool ∧ s'.readU64 (recipient + 72) = newTo := by
   have e := settleSpend_ok h
   subst e
@@ -1583,56 +1721,57 @@ theorem settleSpend_balances {pool recipient newPool newTo : UInt64} {s s' : Svm
   all_goals bv_decide
 
 /-- **THEOREM (`shieldedPool_spend_moves_the_amount`)**: a spend that succeeds leaves the pool with
-    exactly the amount the instruction names less than it had when the instruction started, and
-    the recipient with exactly that much more. The amount is the eight bytes at 225 of the
-    instruction data. The pool held at least that much, and the recipient's balance did not
-    overflow.
+    exactly the amount and the fee the instruction names less than it had when the instruction
+    started, and the recipient with exactly the amount more. The amount is the eight bytes at
+    225 of the instruction data and the fee the eight at 505. The pool held at least both, and
+    the recipient's balance did not overflow.
 
     It holds from the start of the instruction to its end, whatever the proof check, the tree
     and the calls into the system program do in between, because the spend works out both
     balances first and writes them last. The conditions are that addresses do not wrap and that
     the recipient's account comes after the pool's, as the runtime lays them out. -/
 theorem shieldedPool_spend_moves_the_amount
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    s.readU64 (ix + 225) ≤ s.readU64 (pool + 72) ∧
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    s.readU64 (ix + 225) + s.readU64 (ix + offFee) ≤ s.readU64 (pool + 72) ∧
     s.readU64 (recipient + 72) ≤ s.readU64 (recipient + 72) + s.readU64 (ix + 225) ∧
-    s'.readU64 (pool + 72) = s.readU64 (pool + 72) - s.readU64 (ix + 225) ∧
+    s'.readU64 (pool + 72) = s.readU64 (pool + 72) - (s.readU64 (ix + 225) + s.readU64 (ix + offFee)) ∧
     s'.readU64 (recipient + 72) = s.readU64 (recipient + 72) + s.readU64 (ix + 225) := by
-  obtain ⟨_, _, _, _, _, _, _, _, hge, hov, _, _, _, _, _, hsettle⟩ := spendWith_steps h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, hge, hov, _, _, _, _, _, _, hsettle⟩ := spendWith_steps h
   obtain ⟨hpool, hrec⟩ := settleSpend_balances hp hr hpr hsettle
   exact ⟨hge, hov, hpool, hrec⟩
 
-/-- **THEOREM (`shieldedPool_spend_conserves_lamports`)**: so the two balances together are what
-    they were. -/
+/-- **THEOREM (`shieldedPool_spend_conserves_lamports`)**: so what the pool lost is what the
+    recipient gained and the fee. -/
 theorem shieldedPool_spend_conserves_lamports
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
-    s'.readU64 (pool + 72) + s'.readU64 (recipient + 72) =
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
+    s'.readU64 (pool + 72) + s'.readU64 (recipient + 72) + s.readU64 (ix + offFee) =
       s.readU64 (pool + 72) + s.readU64 (recipient + 72) := by
   obtain ⟨_, _, hpool, hrec⟩ :=
-    shieldedPool_spend_moves_the_amount pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s s' hp hr hpr h
+    shieldedPool_spend_moves_the_amount pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s s' hp hr hpr h
   rw [hpool, hrec]
   bv_decide
 
 /-- **THEOREM (`shieldedPool_private_transfer_moves_no_lamports`)**: a spend that pays nothing
-    out, which is a transfer between notes, leaves the pool's balance and the recipient's
-    exactly as they were. -/
+    out and no fee, which is a transfer between notes, leaves the pool's balance and the
+    recipient's exactly as they were. -/
 theorem shieldedPool_private_transfer_moves_no_lamports
-    (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
+    (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (hzero : s.readU64 (ix + 225) = 0)
-    (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
+    (hzero : s.readU64 (ix + 225) = 0) (hfree : s.readU64 (ix + offFee) = 0)
+    (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     s'.readU64 (pool + 72) = s.readU64 (pool + 72) ∧
     s'.readU64 (recipient + 72) = s.readU64 (recipient + 72) := by
   obtain ⟨_, _, hpool, hrec⟩ :=
-    shieldedPool_spend_moves_the_amount pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s s' hp hr hpr h
-  rw [hzero] at hpool hrec
+    shieldedPool_spend_moves_the_amount pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s s' hp hr hpr h
+  rw [hzero, hfree] at hpool
+  rw [hzero] at hrec
   exact ⟨by rw [hpool]; bv_decide, by rw [hrec]; bv_decide⟩
 
 end Examples.ShieldedPool
