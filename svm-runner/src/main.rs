@@ -478,25 +478,27 @@ fn test_shielded_pool() {
         data: vec![0u8, bump],
     };
     let init = || init_with(pool_authority, pool_bump);
-    let deposit_into = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32], ring: &[u8; 32]| Instruction {
+    // A deposit names the note's owner, Poseidon(the holder's key, the note's blinding), and carries the note
+    // sealed to its holder, which the program does not read.
+    let deposit_into = |depositor: Address, signs: bool, amount: u64, owner: &[u8; 32], note: &[u8; 88], ring: &[u8; 32]| Instruction {
         program_id,
         accounts: vec![
             AccountMeta::new(depositor, signs),
             AccountMeta::new(pool, false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
         ],
-        data: [&[1u8][..], &amount.to_le_bytes()[..], &holder_key[..], &ring[..]].concat(),
+        data: [&[1u8][..], &amount.to_le_bytes()[..], &owner[..], &ring[..], &note[..]].concat(),
     };
-    let deposit = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32]| {
-        deposit_into(depositor, signs, amount, holder_key, &NO_RING)
+    let deposit = |depositor: Address, signs: bool, amount: u64, owner: &[u8; 32], note: &[u8; 88]| {
+        deposit_into(depositor, signs, amount, owner, note, &NO_RING)
     };
     // A spend: the proof's three points, the nullifier, the two new leaves, the root the proof was built
-    // against, and the address of the nullifier's account.
-    type Spend<'a> = (&'a [u8; 32], &'a [u8; 64], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], Address);
-    // The instruction data of a spend ends with the ring of its two new notes and its second nullifier,
-    // which is zero for a spend of one note.
+    // against, the address of the nullifier's account, and the two new notes, each sealed to its holder.
+    type Spend<'a> = (&'a [u8; 32], &'a [u8; 64], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], Address, &'a [u8; 176]);
+    // The instruction data of a spend ends with the ring of its two new notes, its second nullifier, which
+    // is zero for a spend of one note, and the two sealed notes.
     let join_data = |s: Spend, amount: u64, out_ring: &[u8; 32], nullifier2: &[u8; 32]| -> Vec<u8> {
-        [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..], &out_ring[..], &nullifier2[..]].concat()
+        [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..], &out_ring[..], &nullifier2[..], &s.8[..]].concat()
     };
     let spend_data = |s: Spend, amount: u64, out_ring: &[u8; 32]| join_data(s, amount, out_ring, &NO_SECOND_NOTE);
     let join_accounts = |to: Address, nullifier_account: Address, nullifier2_account: Address| vec![
@@ -517,9 +519,9 @@ fn test_shielded_pool() {
     let first_account = Address::new_from_array(FIRST_NULLIFIER_ACCOUNT);
     let second_account = Address::new_from_array(SECOND_NULLIFIER_ACCOUNT);
     let third_account = Address::new_from_array(THIRD_NULLIFIER_ACCOUNT);
-    let first: Spend = (&FIRST_A, &FIRST_B, &FIRST_C, &FIRST_NULLIFIER, &FIRST_OUT1, &FIRST_OUT2, &FIRST_ROOT, first_account);
-    let second: Spend = (&SECOND_A, &SECOND_B, &SECOND_C, &SECOND_NULLIFIER, &SECOND_OUT1, &SECOND_OUT2, &SECOND_ROOT, second_account);
-    let third: Spend = (&THIRD_A, &THIRD_B, &THIRD_C, &THIRD_NULLIFIER, &THIRD_OUT1, &THIRD_OUT2, &THIRD_ROOT, third_account);
+    let first: Spend = (&FIRST_A, &FIRST_B, &FIRST_C, &FIRST_NULLIFIER, &FIRST_OUT1, &FIRST_OUT2, &FIRST_ROOT, first_account, &FIRST_NOTES);
+    let second: Spend = (&SECOND_A, &SECOND_B, &SECOND_C, &SECOND_NULLIFIER, &SECOND_OUT1, &SECOND_OUT2, &SECOND_ROOT, second_account, &SECOND_NOTES);
+    let third: Spend = (&THIRD_A, &THIRD_B, &THIRD_C, &THIRD_NULLIFIER, &THIRD_OUT1, &THIRD_OUT2, &THIRD_ROOT, third_account, &THIRD_NOTES);
     let send = |svm: &mut LiteSVM, ix: Instruction| {
         svm.expire_blockhash();
         send_ix(svm, &payer, &[], ix)
@@ -533,7 +535,7 @@ fn test_shielded_pool() {
     };
 
     // 1. Init: the empty tree's root, once.
-    assert!(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY)).is_err(), "deposit before init");
+    assert!(send(&mut svm, deposit(payer.pubkey(), true, HOLDER_AMOUNT, &HOLDER_OWNER, &HOLDER_NOTE)).is_err(), "deposit before init");
     assert!(send(&mut svm, init_with(stranger, pool_bump)).is_err(), "an init with an authority that is not the pool's");
     assert!(send(&mut svm, init_with(pool_authority, pool_bump.wrapping_sub(1))).is_err(), "an init with another last seed");
     let c_init = send(&mut svm, init()).expect("init failed").compute_units_consumed;
@@ -541,54 +543,64 @@ fn test_shielded_pool() {
     assert!(send(&mut svm, init()).is_err(), "a second init");
 
     // 2. Two deposits of different amounts: 5 SOL, then 12.45 SOL. Each root is the one computed off chain,
-    //    so each leaf is Poseidon(the amount the program took, the holder's key).
+    //    so each leaf is Poseidon(the amount the program took, the note's owner, no ring, SOL).
     let pool_before = lamports(&svm, &pool);
-    send(&mut svm, deposit(payer.pubkey(), true, OTHER_AMOUNT, &OTHER_KEY)).expect("first deposit failed");
+    send(&mut svm, deposit(payer.pubkey(), true, OTHER_AMOUNT, &OTHER_OWNER, &OTHER_NOTE)).expect("first deposit failed");
     assert_eq!(root(&svm), ROOT_AFTER_ONE, "the root after one deposit");
-    let c_deposit = send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY)).expect("second deposit failed").compute_units_consumed;
+    let c_deposit = send(&mut svm, deposit(payer.pubkey(), true, HOLDER_AMOUNT, &HOLDER_OWNER, &HOLDER_NOTE)).expect("second deposit failed").compute_units_consumed;
     assert_eq!(root(&svm), ROOT_AFTER_TWO, "the root after two deposits");
     assert_eq!(leaves(&svm), 2);
-    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + HOLDER_AMOUNT);
 
     // 3. Deposits that are refused and change nothing: unsigned, of nothing, and for a key that is no field element.
-    assert!(send(&mut svm, deposit(stranger, false, DEPOSITED, &HOLDER_KEY)).is_err(), "an unsigned deposit");
-    refused_with(send(&mut svm, deposit(payer.pubkey(), true, 0, &HOLDER_KEY)), 11, "a deposit of nothing");
-    refused_with(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &[0xff; 32])), 1, "a key that is no field element");
-    refused_with(send(&mut svm, deposit_into(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY, &[0xff; 32])), 1, "a ring that is no field element");
-    let mut short = deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY);
-    short.data.truncate(41);
-    assert!(send(&mut svm, short).is_err(), "a deposit that names no ring");
+    assert!(send(&mut svm, deposit(stranger, false, HOLDER_AMOUNT, &HOLDER_OWNER, &HOLDER_NOTE)).is_err(), "an unsigned deposit");
+    refused_with(send(&mut svm, deposit(payer.pubkey(), true, 0, &HOLDER_OWNER, &HOLDER_NOTE)), 11, "a deposit of nothing");
+    refused_with(send(&mut svm, deposit(payer.pubkey(), true, HOLDER_AMOUNT, &[0xff; 32], &HOLDER_NOTE)), 1, "an owner that is no field element");
+    refused_with(send(&mut svm, deposit_into(payer.pubkey(), true, HOLDER_AMOUNT, &HOLDER_OWNER, &HOLDER_NOTE, &[0xff; 32])), 1, "a ring that is no field element");
+    let mut short = deposit(payer.pubkey(), true, HOLDER_AMOUNT, &HOLDER_OWNER, &HOLDER_NOTE);
+    short.data.truncate(73);
+    assert!(send(&mut svm, short).is_err(), "a deposit that carries no note");
     assert_eq!(root(&svm), ROOT_AFTER_TWO);
-    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + HOLDER_AMOUNT);
 
     // 4. A proof pays its amount, to its recipient, with its two new notes and its nullifier, and nothing else
     //    (error 7: not proved). One lamport more than was proved is refused like any other amount.
     refused_with(send(&mut svm, spend(recipient, first, WITHDRAWN + 1)), 7, "one lamport more than the proof allows");
-    refused_with(send(&mut svm, spend(recipient, first, DEPOSITED)), 7, "the whole note on a proof for part of it");
+    refused_with(send(&mut svm, spend(recipient, first, HOLDER_AMOUNT)), 7, "the whole note on a proof for part of it");
     refused_with(send(&mut svm, spend(recipient, first, 0)), 7, "nothing paid on a proof for a payment");
     refused_with(send(&mut svm, spend(stranger, first, WITHDRAWN)), 7, "a payment to another address");
-    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, &SECOND_OUT1, first.5, first.6, first.7), WITHDRAWN)), 7, "another first note");
-    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.5, first.4, first.6, first.7), WITHDRAWN)), 7, "the two new notes the other way round");
-    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, &SECOND_NULLIFIER, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another nullifier");
-    refused_with(send(&mut svm, spend(recipient, (second.0, second.1, second.2, first.3, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another proof");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, &SECOND_OUT1, first.5, first.6, first.7, first.8), WITHDRAWN)), 7, "another first note");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.5, first.4, first.6, first.7, first.8), WITHDRAWN)), 7, "the two new notes the other way round");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, &SECOND_NULLIFIER, first.4, first.5, first.6, first.7, first.8), WITHDRAWN)), 7, "another nullifier");
+    refused_with(send(&mut svm, spend(recipient, (second.0, second.1, second.2, first.3, first.4, first.5, first.6, first.7, second.8), WITHDRAWN)), 7, "another proof");
     // The proof says its two new notes are in no ring, so they cannot be put in one.
     refused_with(
         send(&mut svm, Instruction { program_id, accounts: spend_accounts(recipient, first.7), data: spend_data(first, WITHDRAWN, &RING) }),
         7, "new notes in a ring the proof does not name",
     );
     // A root the pool never had, or has not reached yet, is refused before the proof is looked at (error 12).
-    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, &NEVER_A_ROOT, first.7), WITHDRAWN)), 12, "a root the pool never had");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, &NEVER_A_ROOT, first.7, first.8), WITHDRAWN)), 12, "a root the pool never had");
     refused_with(send(&mut svm, spend(recipient, second, 0)), 12, "a root the pool has not reached");
-    // The right proof with an account that is not its nullifier's: the runtime refuses the signed call.
-    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, second_account), WITHDRAWN)).is_err(), "another nullifier's account");
-    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger), WITHDRAWN)).is_err(), "an account that is no nullifier's");
+    // The right proof with an account that is not its nullifier's: the program asks the runtime for the
+    // nullifier's address and takes no other (error 14).
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, second_account, first.8), WITHDRAWN)), 14, "another nullifier's account");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger, first.8), WITHDRAWN)), 14, "an account that is no nullifier's");
+    // The proof is for the two sealed notes it was made with. One bit changed on the way, or the two the
+    // other way round, and it does not fit.
+    let mut changed = FIRST_NOTES;
+    changed[100] ^= 1;
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, first.7, &changed), WITHDRAWN)), 7, "a sealed note changed on the way");
+    let mut swapped = [0u8; 176];
+    swapped[..88].copy_from_slice(&FIRST_NOTES[88..]);
+    swapped[88..].copy_from_slice(&FIRST_NOTES[..88]);
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, first.7, &swapped), WITHDRAWN)), 7, "the two sealed notes the other way round");
     assert!(!spent(&svm, &first_account), "a refused spend marks no nullifier");
     assert_eq!(root(&svm), ROOT_AFTER_TWO, "a refused spend adds no leaf");
 
     // 4b. Someone else's deposit lands first, and the root moves on. The first proof was built against the
     //     root before it, which the pool still remembers.
     assert_eq!(FIRST_ROOT, ROOT_AFTER_TWO);
-    send(&mut svm, deposit(payer.pubkey(), true, LATE_AMOUNT, &LATE_KEY)).expect("the late deposit failed");
+    send(&mut svm, deposit(payer.pubkey(), true, LATE_AMOUNT, &LATE_OWNER, &LATE_NOTE)).expect("the late deposit failed");
     assert_eq!(root(&svm), ROOT_AFTER_LATE, "the root after the late deposit");
     assert_ne!(root(&svm), FIRST_ROOT, "the root moved on after the first proof was built");
 
@@ -596,18 +608,18 @@ fn test_shielded_pool() {
     //    program's, and the 8.89 SOL left joins the tree as a new note of the holder's.
     let recipient_before = lamports(&svm, &recipient);
     let c_withdraw = send(&mut svm, spend(recipient, first, WITHDRAWN)).expect("withdrawal failed").compute_units_consumed;
-    assert_eq!(WITHDRAWN + LEFT, DEPOSITED);
+    assert_eq!(WITHDRAWN + LEFT, HOLDER_AMOUNT);
     assert_eq!(lamports(&svm, &recipient), recipient_before + WITHDRAWN);
-    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED + LATE_AMOUNT - WITHDRAWN);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + HOLDER_AMOUNT + LATE_AMOUNT - WITHDRAWN);
     assert!(spent(&svm, &first_account), "the nullifier's account is the program's");
     assert_eq!(lamports(&svm, &first_account), NULLIFIER_RENT);
     assert_eq!(leaves(&svm), 5);
     assert_eq!(root(&svm), ROOT_AFTER_FIRST, "the root with the two new notes");
 
     // 6. The same spend again: the note is spent (error 8), and nothing moves. With any other account in the
-    //    nullifier's place, the runtime refuses the signed call, so the note has no second account to spend from.
+    //    nullifier's place, the program refuses it (error 14), so the note has no second account to spend from.
     refused_with(send(&mut svm, spend(recipient, first, WITHDRAWN)), 8, "a second spend of the same note");
-    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger), WITHDRAWN)).is_err(), "the spent note through another account");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger, first.8), WITHDRAWN)), 14, "the spent note through another account");
     assert_eq!(lamports(&svm, &recipient), recipient_before + WITHDRAWN);
     assert_eq!(root(&svm), ROOT_AFTER_FIRST);
 
@@ -674,7 +686,7 @@ fn test_shielded_pool() {
         ring_call(config, authority, pool_program, spend_accounts(to, s.7), spend_data(s, amount, &NO_RING))
     };
     let fourth_account = Address::new_from_array(FOURTH_NULLIFIER_ACCOUNT);
-    let fourth: Spend = (&FOURTH_A, &FOURTH_B, &FOURTH_C, &FOURTH_NULLIFIER, &FOURTH_OUT1, &FOURTH_OUT2, &FOURTH_ROOT, fourth_account);
+    let fourth: Spend = (&FOURTH_A, &FOURTH_B, &FOURTH_C, &FOURTH_NULLIFIER, &FOURTH_OUT1, &FOURTH_OUT2, &FOURTH_ROOT, fourth_account, &FOURTH_NOTES);
     let ring_refused_with = |result: litesvm::types::TransactionResult, error: &str, what: &str| {
         let failed = result.err().unwrap_or_else(|| panic!("TimelockRing accepted {what}"));
         assert!(
@@ -692,7 +704,7 @@ fn test_shielded_pool() {
 
     // 9b. A deposit of 4 SOL into the ring. Anyone can make one: the ring is only a value in the leaf.
     let pool_ringed = lamports(&svm, &pool);
-    send(&mut svm, deposit_into(payer.pubkey(), true, LOCKED_AMOUNT, &LOCKED_KEY, &RING)).expect("the deposit into the ring failed");
+    send(&mut svm, deposit_into(payer.pubkey(), true, LOCKED_AMOUNT, &LOCKED_OWNER, &LOCKED_NOTE, &RING)).expect("the deposit into the ring failed");
     assert_eq!(root(&svm), ROOT_AFTER_LOCKED, "the root after the deposit into the ring");
     assert_eq!(FOURTH_ROOT, ROOT_AFTER_LOCKED);
 
@@ -771,7 +783,7 @@ fn test_shielded_pool() {
     let vault22 = create_token_account(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, pool_authority);
     create_token_account_at(&mut svm, &payer, SPL_TOKEN_2022_ID, recipient22, mint22, stranger);
 
-    let deposit_tokens = |token_program: Address, source: Address, vault: Address, mint: Address, amount: u64, holder_key: &[u8; 32], ring: &[u8; 32]| Instruction {
+    let deposit_tokens = |token_program: Address, source: Address, vault: Address, mint: Address, amount: u64, owner: &[u8; 32], note: &[u8; 88], ring: &[u8; 32]| Instruction {
         program_id,
         accounts: vec![
             AccountMeta::new(payer.pubkey(), true),
@@ -781,7 +793,7 @@ fn test_shielded_pool() {
             AccountMeta::new_readonly(mint, false),
             AccountMeta::new_readonly(token_program, false),
         ],
-        data: [&[3u8][..], &amount.to_le_bytes()[..], &holder_key[..], &ring[..]].concat(),
+        data: [&[3u8][..], &amount.to_le_bytes()[..], &owner[..], &ring[..], &note[..]].concat(),
     };
     // A spend of tokens: the pool's five accounts, then the pool's token account, its authority, the mint
     // and the token program. The data is a spend's, with 4 for its first byte.
@@ -810,16 +822,16 @@ fn test_shielded_pool() {
 
     // 10a. Deposits that are refused: into a token account the pool does not control, into the pool's token
     //      account for another token, of nothing, and with a program that is no token program.
-    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, strangers_tokens, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)), 13, "a deposit into a token account that is not the pool's");
-    assert!(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault22, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).is_err(), "a deposit into the pool's account for another token");
-    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, 0, &TOKEN_KEY, &NO_RING)), 11, "a deposit of no tokens");
-    assert!(send(&mut svm, deposit_tokens(SYSTEM_PROGRAM_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).is_err(), "a deposit with no token program");
+    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, strangers_tokens, token_mint, TOKEN_AMOUNT, &TOKEN_OWNER, &TOKEN_NOTE, &NO_RING)), 13, "a deposit into a token account that is not the pool's");
+    assert!(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault22, token_mint, TOKEN_AMOUNT, &TOKEN_OWNER, &TOKEN_NOTE, &NO_RING)).is_err(), "a deposit into the pool's account for another token");
+    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, 0, &TOKEN_OWNER, &TOKEN_NOTE, &NO_RING)), 11, "a deposit of no tokens");
+    assert!(send(&mut svm, deposit_tokens(SYSTEM_PROGRAM_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_OWNER, &TOKEN_NOTE, &NO_RING)).is_err(), "a deposit with no token program");
     assert_eq!(token_balance(&svm, &vault), 0);
     assert_eq!(root(&svm), ROOT_AFTER_FOURTH);
 
     // 10b. 250.75 of the token goes in. The root is the one computed off chain for a leaf of that amount and
     //      that mint's asset, so the note is of what the pool's token account received.
-    let c_token_deposit = send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).expect("the token deposit failed").compute_units_consumed;
+    let c_token_deposit = send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_OWNER, &TOKEN_NOTE, &NO_RING)).expect("the token deposit failed").compute_units_consumed;
     assert_eq!(token_balance(&svm, &vault), TOKEN_AMOUNT);
     assert_eq!(root(&svm), ROOT_AFTER_TOKEN_DEPOSIT, "the root after the token deposit");
     assert_eq!(FIFTH_ROOT, ROOT_AFTER_TOKEN_DEPOSIT);
@@ -827,7 +839,7 @@ fn test_shielded_pool() {
     // 10c. The token's note is not SOL and not another token. Taken out as SOL, the asset is zero and the
     //      proof does not fit. Taken out as the second token, the asset is that mint's and it does not fit.
     let fifth_account = Address::new_from_array(FIFTH_NULLIFIER_ACCOUNT);
-    let fifth: Spend = (&FIFTH_A, &FIFTH_B, &FIFTH_C, &FIFTH_NULLIFIER, &FIFTH_OUT1, &FIFTH_OUT2, &FIFTH_ROOT, fifth_account);
+    let fifth: Spend = (&FIFTH_A, &FIFTH_B, &FIFTH_C, &FIFTH_NULLIFIER, &FIFTH_OUT1, &FIFTH_OUT2, &FIFTH_ROOT, fifth_account, &FIFTH_NOTES);
     let pool_sol = lamports(&svm, &pool);
     refused_with(send(&mut svm, spend(token_recipient, fifth, TOKEN_PAID)), 7, "a token's note taken out as SOL");
     assert_eq!(lamports(&svm, &pool), pool_sol);
@@ -864,7 +876,7 @@ fn test_shielded_pool() {
 
     // 10e. A private transfer of tokens: the 150.5 is split between two notes, and no token moves.
     let sixth_account = Address::new_from_array(SIXTH_NULLIFIER_ACCOUNT);
-    let sixth: Spend = (&SIXTH_A, &SIXTH_B, &SIXTH_C, &SIXTH_NULLIFIER, &SIXTH_OUT1, &SIXTH_OUT2, &SIXTH_ROOT, sixth_account);
+    let sixth: Spend = (&SIXTH_A, &SIXTH_B, &SIXTH_C, &SIXTH_NULLIFIER, &SIXTH_OUT1, &SIXTH_OUT2, &SIXTH_ROOT, sixth_account, &SIXTH_NOTES);
     send(&mut svm, spend_tokens(token_recipient, sixth, 0)).expect("the private transfer of tokens failed");
     assert_eq!(token_balance(&svm, &vault), TOKEN_LEFT, "a private transfer moves no tokens");
     assert_eq!(token_balance(&svm, &token_recipient), TOKEN_PAID);
@@ -873,11 +885,11 @@ fn test_shielded_pool() {
 
     // 10f. The second token, deposited into the ring: 77 of it. The pool takes its note only through the
     //      ring, which passes the pool's nine accounts on as they came and adds its authority.
-    send(&mut svm, deposit_tokens(SPL_TOKEN_2022_ID, holder22, vault22, mint22, TOKEN22_AMOUNT, &TOKEN22_KEY, &RING)).expect("the deposit of the second token failed");
+    send(&mut svm, deposit_tokens(SPL_TOKEN_2022_ID, holder22, vault22, mint22, TOKEN22_AMOUNT, &TOKEN22_OWNER, &TOKEN22_NOTE, &RING)).expect("the deposit of the second token failed");
     assert_eq!(token_balance(&svm, &vault22), TOKEN22_AMOUNT);
     assert_eq!(root(&svm), ROOT_AFTER_TOKEN22_DEPOSIT);
     let seventh_account = Address::new_from_array(SEVENTH_NULLIFIER_ACCOUNT);
-    let seventh: Spend = (&SEVENTH_A, &SEVENTH_B, &SEVENTH_C, &SEVENTH_NULLIFIER, &SEVENTH_OUT1, &SEVENTH_OUT2, &SEVENTH_ROOT, seventh_account);
+    let seventh: Spend = (&SEVENTH_A, &SEVENTH_B, &SEVENTH_C, &SEVENTH_NULLIFIER, &SEVENTH_OUT1, &SEVENTH_OUT2, &SEVENTH_ROOT, seventh_account, &SEVENTH_NOTES);
     let seventh_accounts = || token_spend_accounts(recipient22, seventh.7, pool_authority, vault22, mint22, SPL_TOKEN_2022_ID);
     refused_with(
         send(&mut svm, Instruction { program_id, accounts: seventh_accounts(), data: token_spend_data(seventh, TOKEN22_AMOUNT) }),
@@ -892,15 +904,15 @@ fn test_shielded_pool() {
     // SOL in the pool is what it was before the tokens came.
     assert_eq!(lamports(&svm, &pool), pool_sol);
 
-    // 11. Joins. The holder kept a note of 6.89 SOL in step 7. A deposit of 3.11 SOL to a second key of theirs
+    // 11. Joins. The holder kept a note of 6.89 SOL in step 7. A deposit of 3.11 SOL to the same address
     //     makes another. One spend takes both and pays out 10 SOL, which neither holds alone.
-    send(&mut svm, deposit(payer.pubkey(), true, JOIN_AMOUNT, &JOIN_KEY)).expect("the deposit to be joined failed");
+    send(&mut svm, deposit(payer.pubkey(), true, JOIN_AMOUNT, &JOIN_OWNER, &JOIN_NOTE)).expect("the deposit to be joined failed");
     assert_eq!(root(&svm), ROOT_AFTER_JOIN_DEPOSIT);
     assert_eq!(EIGHTH_ROOT, ROOT_AFTER_JOIN_DEPOSIT);
     assert_eq!(JOINED, KEPT + JOIN_AMOUNT);
     let eighth_account = Address::new_from_array(EIGHTH_NULLIFIER_ACCOUNT);
     let eighth_account2 = Address::new_from_array(EIGHTH_NULLIFIER2_ACCOUNT);
-    let eighth: Spend = (&EIGHTH_A, &EIGHTH_B, &EIGHTH_C, &EIGHTH_NULLIFIER, &EIGHTH_OUT1, &EIGHTH_OUT2, &EIGHTH_ROOT, eighth_account);
+    let eighth: Spend = (&EIGHTH_A, &EIGHTH_B, &EIGHTH_C, &EIGHTH_NULLIFIER, &EIGHTH_OUT1, &EIGHTH_OUT2, &EIGHTH_ROOT, eighth_account, &EIGHTH_NOTES);
     let join = |to: Address, s: Spend, amount: u64, nullifier2: &[u8; 32], nullifier2_account: Address| Instruction {
         program_id, accounts: join_accounts(to, s.7, nullifier2_account), data: join_data(s, amount, &NO_RING, nullifier2),
     };
@@ -909,7 +921,7 @@ fn test_shielded_pool() {
     refused_with(send(&mut svm, spend(recipient, eighth, JOINED)), 7, "a join's proof with its second note left out");
     refused_with(send(&mut svm, join(recipient, eighth, JOINED, &FIRST_NULLIFIER, eighth_account2)), 7, "a join's proof with another second nullifier");
     refused_with(send(&mut svm, join(recipient, eighth, JOINED + 1, &EIGHTH_NULLIFIER2, eighth_account2)), 7, "one lamport more than the two notes hold");
-    assert!(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, stranger)).is_err(), "a second account that is no nullifier's");
+    refused_with(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, stranger)), 14, "a second account that is no nullifier's");
     assert!(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER, eighth_account)).is_err(), "the same note as both notes of a join");
     assert!(!spent(&svm, &eighth_account) && !spent(&svm, &eighth_account2), "a refused join marks no nullifier");
     assert_eq!(root(&svm), ROOT_AFTER_JOIN_DEPOSIT);
@@ -927,18 +939,18 @@ fn test_shielded_pool() {
     //      spend is refused (error 8), and so is a spent note's account as the second note of a join. The
     //      first place there is an account nothing has claimed, so the refusal is the second's.
     refused_with(send(&mut svm, join(recipient, eighth, JOINED, &EIGHTH_NULLIFIER2, eighth_account2)), 8, "the join a second time");
-    let second_alone: Spend = (eighth.0, eighth.1, eighth.2, &EIGHTH_NULLIFIER2, eighth.4, eighth.5, eighth.6, eighth_account2);
+    let second_alone: Spend = (eighth.0, eighth.1, eighth.2, &EIGHTH_NULLIFIER2, eighth.4, eighth.5, eighth.6, eighth_account2, eighth.8);
     refused_with(send(&mut svm, spend(recipient, second_alone, JOIN_AMOUNT)), 8, "the second note of a join, spent again alone");
     let unclaimed = Address::new_unique();
     svm.set_account(unclaimed, Account { lamports: 1_000_000, data: vec![], owner: SYSTEM_PROGRAM_ID, ..Default::default() }).unwrap();
-    let onto_spent: Spend = (eighth.0, eighth.1, eighth.2, eighth.3, eighth.4, eighth.5, eighth.6, unclaimed);
+    let onto_spent: Spend = (eighth.0, eighth.1, eighth.2, eighth.3, eighth.4, eighth.5, eighth.6, unclaimed, eighth.8);
     refused_with(send(&mut svm, join(recipient, onto_spent, JOINED, &EIGHTH_NULLIFIER, eighth_account)), 8, "a spent note as the second note of a join");
     assert_eq!(lamports(&svm, &recipient), recipient_joined + JOINED);
 
     // 11d. A join of tokens: the two notes of step 10e, 50.5 and 100, paid out together.
     let ninth_account = Address::new_from_array(NINTH_NULLIFIER_ACCOUNT);
     let ninth_account2 = Address::new_from_array(NINTH_NULLIFIER2_ACCOUNT);
-    let ninth: Spend = (&NINTH_A, &NINTH_B, &NINTH_C, &NINTH_NULLIFIER, &NINTH_OUT1, &NINTH_OUT2, &NINTH_ROOT, ninth_account);
+    let ninth: Spend = (&NINTH_A, &NINTH_B, &NINTH_C, &NINTH_NULLIFIER, &NINTH_OUT1, &NINTH_OUT2, &NINTH_ROOT, ninth_account, &NINTH_NOTES);
     let join_tokens = |amount: u64, nullifier2: &[u8; 32], nullifier2_account: Address| {
         let mut data = join_data(ninth, amount, &NO_RING, nullifier2);
         data[0] = 4;

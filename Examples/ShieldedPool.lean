@@ -5,9 +5,20 @@
   pool, and keep the rest in a new note. Put in 12.45 SOL, take out 3.56 SOL, send a friend 2 SOL
   of what is left, and a note of 6.89 SOL remains that only its holder can spend.
 
-  A note is an amount and a secret. Its holder shows the chain Poseidon(1, secret), the holder's
-  key, and the note's leaf in the pool's Merkle tree is Poseidon(amount, holder's key, ring,
-  asset). Spending it shows Poseidon(2, secret), its nullifier.
+  A holder has a secret, and their key is Poseidon(1, secret). Their address is that key and
+  an X25519 key, and it is used again and again. Whoever makes a note for them picks a number
+  of their own, the note's blinding, and the note's owner is Poseidon(key, blinding), so two
+  notes for one holder do not look alike. A note's leaf in the pool's Merkle tree is
+  Poseidon(amount, owner, ring, asset). Spending it shows Poseidon(2, secret, the leaf's
+  index), its nullifier: the index is the note's own, so every note has its own nullifier.
+
+  **A note reaches its holder in the transaction that makes it.** A deposit and a spend carry
+  each new note's amount and blinding encrypted to its holder's X25519 key, 88 bytes a note
+  (HPKE, RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305; `scripts/zk-fixtures` seals and
+  opens them). The holder tries each note they see, and it is theirs if it opens and its leaf
+  is the one on chain. The key that reads is not the secret that spends. The program does not
+  read the sealed notes. A spend's proof is bound to them, through their SHA-256, so they
+  cannot be swapped on the way.
 
   **Assets.** A note is of one asset: zero for SOL, and for a token Poseidon of the two halves
   of its mint's address. Tokens of the SPL Token program and of Token-2022 go in and out the
@@ -34,38 +45,38 @@
     notes: the proof is then for two leaves of the same asset and ring with two nullifiers, and
     what is paid and the two new notes add up to both. A spend of one note gives zero for the
     second nullifier. The proof's one
-    public input is Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf, amount paid,
-    recipient, ring of the note spent, ring of the new notes, asset), which the program computes
-    from the instruction, the recipient account's address, the account that signed as the ring's
-    authority and the mint. The root is one of the last 32 the pool has had, so a proof stays good while other
+    public input is Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf,
+    amount paid, recipient, ring of the notes spent, ring of the new notes, asset, the sealed
+    notes' hash), which the program computes from the instruction, the recipient account's
+    address, the account that signed as the ring's authority and the mint. The root is one of the last 32 the pool has had, so a proof stays good while other
     people's deposits and spends land ahead of it. So a proof pays one amount to one recipient
     and leaves two notes, and nobody learns which note it spends. The two new leaves join the
     tree.
 
     With an amount paid, it is a withdrawal, and the rest is change. With nothing paid, it is a
     private transfer: the chain is shown a nullifier and two leaves, and no amount and no party.
-    The receiver's note is for a holder's key the receiver gave the sender, one key a note.
+    The receiver's note is for their address, which they give out once and anyone can send to.
 
   **A note is spent once.** Each nullifier has one account of its own, at the program address
-  with the seeds "null", the nullifier and the byte 255. A spend takes that account while the
-  system program still owns it, and makes this program its owner with a call signed by those
-  seeds, which the runtime allows for that address and no other. The byte is fixed, so a
-  nullifier has one account. About half of all nullifiers have no such address, and a note with
-  one of those could not be spent, so whoever makes a note picks a secret whose nullifier has
-  one (`scripts/zk-fixtures` shows how).
+  with the seeds "null" and the nullifier, and the highest last seed that gives an address. The
+  program asks the runtime for that address (`sol_try_find_program_address`) and takes no other
+  account for the nullifier. A spend takes the account while the system program still owns it,
+  and makes this program its owner with a call signed by those seeds. Every nullifier has such
+  an account, so no note is made that cannot be spent.
 
   The Groth16 check is `Examples.PrivateSpend`'s, with this pool's key.
 
   Accounts and instruction data, by the first byte of the data:
     0 init           [pool (writable), the pool's authority (writable),     1 + the authority's last seed (u8)
                       system]
-    1 deposit        [depositor (signer, writable), pool (writable),        1 + amount (u64) + holder's key (32) + ring (32)
-                      system]
+    1 deposit        [depositor (signer, writable), pool (writable),        1 + amount (u64) + the note's owner (32)
+                      system]                                                 + ring (32) + the note, sealed (88)
     2 spend          [pool (writable), recipient (writable),                1 + -A (32) + B (64) + C (32) + nullifier (32)
                       the nullifier's account (writable),                     + two new leaves (32 each) + amount paid (u64)
                       the second nullifier's account (writable),              + the root the proof is for (32)
                       payer (signer, writable), system,                       + the ring of the new notes (32)
                       and for a ringed note the ring's authority (signer)]    + the second nullifier (32), or zeros
+                                                                              + the two new notes, sealed (88 each)
     3 deposit tokens [depositor (signer), pool (writable),                  as for 1
                       the depositor's token account (writable),
                       the pool's token account (writable), mint,
@@ -101,8 +112,10 @@
     not, but a private transfer of a token's notes names the token's mint.
   - A deposit of a token that takes a fee on transfers is credited with what arrived. That is
     written and not tested: the tokens in `svm-runner` take no fee.
-  - A sender tells a receiver about their note off chain. A real pool encrypts that to the
-    receiver in the transaction.
+  - A holder finds their notes by trying every note on chain. A real pool gives each sealed
+    note a tag that lets its holder skip the others quickly.
+  - Nothing checks that a sealed note is the note beside it. Whoever seals a wrong one loses
+    what they sent, and nobody else does.
   - No fee and no relayer.
   - The key is for this example only (`Examples.ShieldedPoolKey`).
 -/
@@ -135,8 +148,14 @@ abbrev authorityTag : UInt32 := 0x6c6f6f70
 
 /-- The first seed of a nullifier's account: the four bytes "null". -/
 abbrev nullifierTag  : UInt32 := 0x6c6c756e
-/-- The last seed of a nullifier's account. It is fixed, so a nullifier has one account. -/
-abbrev nullifierSeed : UInt8 := 255
+/-- A note sealed to its holder: HPKE's 32-byte encapsulated key, the 40 bytes of the amount and
+    the blinding, and the cipher's 16-byte tag. -/
+abbrev sealedLen : UInt64 := 88
+/-- A deposit's data: its first byte, the amount, the owner, the ring and one sealed note. -/
+abbrev depositLen : UInt64 := 161
+/-- A spend's data: 329 bytes of proof and public values, and two sealed notes from there on. -/
+abbrev spendLen : UInt64 := 505
+abbrev offSealed : UInt64 := 329
 /-- The rent of an account with no data, which a nullifier's account holds. -/
 abbrev nullifierRent : UInt64 := 890880
 
@@ -147,6 +166,7 @@ abbrev errTreeFull  : UInt64 := Err.custom 10
 abbrev errAmount    : UInt64 := Err.custom 11
 abbrev errRoot      : UInt64 := Err.custom 12
 abbrev errVault     : UInt64 := Err.custom 13
+abbrev errNullifierAccount : UInt64 := Err.custom 14
 
 /-- The pool account is this program's, writable, of the pool's size and passed once. -/
 @[noinline] def requirePool (pool progId : Ptr) : SolanaM Unit := do
@@ -318,8 +338,8 @@ decreasing_by
 
 /-! ### Deposit -/
 
-/-- The leaf of a note of `amount` of this asset for this holder's key in this ring,
-    Poseidon(amount, key, ring, asset), appended to the tree. The amount is the one the pool
+/-- The leaf of a note of `amount` of this asset for this owner in this ring,
+    Poseidon(amount, owner, ring, asset), appended to the tree. The amount is the one the pool
     took, so the note holds no more than was paid. -/
 @[noinline] def depositNote (pool holderKey ring asset amount : UInt64) : SolanaM Unit := do
   let buf ← stackAlloc 128
@@ -337,7 +357,7 @@ decreasing_by
   insertLeaf pool (buf + 96)
 
 def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 73) Err.invalidInstructionData
+  SolanaM.require (ixLen == depositLen) Err.invalidInstructionData
   let pool ← AccountView.nextCursor depositor
   let sysProg ← AccountView.nextCursor pool
   AccountView.requireNonDup depositor
@@ -383,7 +403,7 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
     For a token that takes a fee on transfers it is less, and the note holds what the pool
     holds. -/
 def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 73) Err.invalidInstructionData
+  SolanaM.require (ixLen == depositLen) Err.invalidInstructionData
   let pool ← AccountView.nextCursor depositor
   let source ← AccountView.nextCursor pool
   let vault ← AccountView.nextCursor source
@@ -454,12 +474,25 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   requireFresh nf
   if second then requireFresh nf2
 
-/-- Take a nullifier's account: fund it, and make this program its owner with a call signed by
-    the seeds "null", the nullifier and 255. The runtime lets those seeds sign for the address
-    they derive and for no other, so an account that is not this nullifier's is refused there. -/
+/-- Take a nullifier's account. Its address is the one the runtime derives for this program
+    from the seeds "null" and the nullifier, with the highest last seed that gives an address:
+    the program asks the runtime for it and takes no other account. Then it funds the account
+    and makes this program its owner with a call signed by those seeds. -/
 @[noinline] def claim (sysProg payer nf progId nullifier : Ptr) : SolanaM Unit := do
+  -- two seeds as (address, length) at 0, the tag at 32, the address found at 40, its last seed at 72
+  let seeds ← stackAlloc 80
+  storeU32 seeds 32 nullifierTag
+  storeU64 seeds 0 (seeds + 32)
+  storeU64 seeds 8 4
+  storeU64 seeds 16 nullifier
+  storeU64 seeds 24 32
+  let rc ← tryFindProgramAddress seeds 2 progId (seeds + 40) (seeds + 72)
+  SolanaM.require (rc == 0) errNullifierAccount
+  let same ← pubkeyEq (seeds + 40) (AccountView.keyPtr nf)
+  SolanaM.require same errNullifierAccount
+  let bump ← loadU8 seeds 72
   CPI.systemTransfer sysProg payer nf nullifierRent
-  CPI.systemAssignSigned sysProg nf progId nullifierTag nullifier nullifierSeed
+  CPI.systemAssignSigned sysProg nf progId nullifierTag nullifier bump
 
 /-- The account has left the system program's hands. -/
 @[noinline] def requireMarked (nf : Ptr) : SolanaM Unit := do
@@ -498,12 +531,23 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
 
 /-! ### Spend -/
 
+/-- The two sealed notes of a spend as one field element at `dst`: their SHA-256, with its first
+    byte cleared so that it is below the field's modulus. The proof is bound to it, so the notes
+    a spend carries are the ones its maker sealed. -/
+@[noinline] def hashSealedNotes (sealed dst : Ptr) : SolanaM Unit := do
+  let slice ← stackAlloc 16
+  storeU64 slice 0 sealed
+  storeU64 slice 8 (2 * sealedLen)
+  let rc ← sha256 slice 1 dst
+  SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
+  storeU8 dst 0 0
+
 /-- Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf, amount paid,
-    recipient, ring of the notes spent, ring of the new notes, asset), written where the
-    multiplication reads its scalar. An address is 32 bytes and a field element is a little
+    recipient, ring of the notes spent, ring of the new notes, asset, the sealed notes' hash),
+    written where the multiplication reads its scalar. An address is 32 bytes and a field element is a little
     less, so the recipient goes in as two halves of 16 bytes, each a 32-byte big-endian number. -/
 @[noinline] def hashPublicInput
-    (root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset mulIn : UInt64) :
+    (root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset sealedHash mulIn : UInt64) :
     SolanaM Unit := do
   let buf ← stackAlloc 96
   let key := AccountView.keyPtr recipient
@@ -520,7 +564,7 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 buf 48 k2
   storeU64 buf 56 k3
   writeAmountField (buf + 64) amount
-  let vals ← stackAlloc 176
+  let vals ← stackAlloc 192
   storeU64 vals 0  root
   storeU64 vals 8  32
   storeU64 vals 16 nullifier
@@ -543,21 +587,26 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 vals 152 32
   storeU64 vals 160 asset
   storeU64 vals 168 32
-  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 11 (mulIn + 64)
+  storeU64 vals 176 sealedHash
+  storeU64 vals 184 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 12 (mulIn + 64)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
 
 /-- The proof at `proof` shows a note of the tree with this root and this nullifier, and a
     second one with the second nullifier unless that is zero, in the ring `inRing` and of the
     asset `asset`. Their amounts are `amount` and the amounts of the two new leaves together,
-    which are in the ring `outRing` and of the same asset, for this recipient. -/
+    which are in the ring `outRing` and of the same asset, for this recipient, and it was made
+    for the two sealed notes at `sealed`. -/
 @[noinline] def verifySpend
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset : UInt64) :
+    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed : UInt64) :
     SolanaM Unit := do
   let pairing ← stackAlloc 768
   let mulIn ← stackAlloc 96
   let addIn ← stackAlloc 128
+  let sealedHash ← stackAlloc 32
   Examples.ShieldedPoolKey.write pairing mulIn addIn
-  hashPublicInput root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset mulIn
+  hashSealedNotes sealed sealedHash
+  hashPublicInput root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset sealedHash mulIn
   Examples.PrivateSpend.loadProof proof pairing
   Examples.PrivateSpend.prepareInput pairing mulIn addIn
   Examples.PrivateSpend.checkPairing pairing
@@ -572,7 +621,7 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
     the tree and the nullifier's account is marked. So the payment does not depend on anything
     those steps do in between. -/
 def spendWith (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 329) Err.invalidInstructionData
+  SolanaM.require (ixLen == spendLen) Err.invalidInstructionData
   requirePool pool progId
   AccountView.requireNonDup recipient
   let writable ← AccountView.isWritable recipient
@@ -593,7 +642,7 @@ def spendWith (pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset 
   let toBal ← AccountView.lamports recipient
   let newTo ← checkedAdd64 toBal amount
   verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) amount inRing
-    (ix + 265) asset
+    (ix + 265) asset (ix + offSealed)
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second
@@ -625,7 +674,7 @@ def handleSpend (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
 def tokenSpendBefore
     (pool recipient nf nf2 payer sysProg vault authority mint tokProg progId ix ixLen inRing : Ptr)
     (second : Bool) : SolanaM Unit := do
-  SolanaM.require (ixLen == 329) Err.invalidInstructionData
+  SolanaM.require (ixLen == spendLen) Err.invalidInstructionData
   requirePool pool progId
   let done ← AccountView.readDataU64 pool offInit
   SolanaM.require (done == 1) Err.uninitializedAccount
@@ -648,7 +697,7 @@ def tokenSpendBefore
   let asset ← stackAlloc 32
   hashAddress (AccountView.keyPtr mint) asset
   verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) amount inRing
-    (ix + 265) asset
+    (ix + 265) asset (ix + offSealed)
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   payTokens pool vault mint recipient authority tokProg amount
@@ -720,17 +769,19 @@ theorem byteSwap64_example : byteSwap64 0x0102030405060708 = 0x0807060504030201 
 /-- **THEOREM (`verifySpend_ok`)**: the proof check succeeds only if the runtime's pairing
     function answered one for the pairing buffer. -/
 theorem verifySpend_ok
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset : UInt64)
+    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed : UInt64)
     (s s' : SvmState)
-    (h : verifySpend root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset s =
+    (h : verifySpend root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset sealed s =
       .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   unfold verifySpend at h
   obtain ⟨pairing, _, _, h1⟩ := bind_ok_elim h
   obtain ⟨mulIn, _, _, h2⟩ := bind_ok_elim h1
   obtain ⟨addIn, _, _, h3⟩ := bind_ok_elim h2
-  obtain ⟨_, _, _, h4⟩ := bind_ok_elim h3
-  obtain ⟨_, _, _, h5⟩ := bind_ok_elim h4
+  obtain ⟨sealedHash, _, _, h3b⟩ := bind_ok_elim h3
+  obtain ⟨_, _, _, h4⟩ := bind_ok_elim h3b
+  obtain ⟨_, _, _, h4b⟩ := bind_ok_elim h4
+  obtain ⟨_, _, _, h5⟩ := bind_ok_elim h4b
   obtain ⟨_, _, _, h6⟩ := bind_ok_elim h5
   obtain ⟨_, s1, _, h7⟩ := bind_ok_elim h6
   exact ⟨pairing, s1, checkPairing_ok pairing s1 s' h7⟩
@@ -962,6 +1013,44 @@ theorem requireMarked_ok {nf : Ptr} {s s' : SvmState}
   rw [← hOwn.1, hb'] at hnot
   exact absurd hnot (by decide)
 
+/-- **THEOREM (`claim_takes_the_derived_account`)**: a nullifier's account is taken only if the
+    runtime's derivation answered an address for the two seeds the program gave it and this
+    program's address, and the account's address is those 32 bytes. The derivation is a
+    function of the seeds and the program, so one nullifier has one account.
+
+    The seeds are read from where the program wrote them, `seeds`: the four bytes "null" and
+    the 32 bytes of the nullifier. That they are those bytes is not stated here. -/
+theorem claim_takes_the_derived_account {sysProg payer nf progId nullifier : Ptr} {s s' : SvmState}
+    (h : claim sysProg payer nf progId nullifier s = .ok () s') :
+    ∃ (sa : SvmState) (seeds : Ptr) (address : List UInt8) (bump : UInt8),
+      sa.findProgramAddress (sa.readSlices seeds 2) (sa.readBytes progId 32) = some (address, bump) ∧
+      address.length = 32 ∧
+      SameKey ((sa.writeBytes (seeds + 40) address).writeU8 (seeds + 72) bump) (seeds + 40)
+        (AccountView.keyPtr nf) := by
+  unfold claim at h
+  obtain ⟨seeds, s1, _, h1⟩ := bind_ok_elim h
+  obtain ⟨_, s2, _, h2⟩ := bind_ok_elim h1
+  obtain ⟨_, s3, _, h3⟩ := bind_ok_elim h2
+  obtain ⟨_, s4, _, h4⟩ := bind_ok_elim h3
+  obtain ⟨_, s5, _, h5⟩ := bind_ok_elim h4
+  obtain ⟨_, sa, _, h6⟩ := bind_ok_elim h5
+  obtain ⟨rc, s7, hFind, h7⟩ := bind_ok_elim h6
+  obtain ⟨_, s8, hRc, h8⟩ := bind_ok_elim h7
+  obtain ⟨same, s9, hEq, h9⟩ := bind_ok_elim h8
+  obtain ⟨_, s10, hSame, _⟩ := bind_ok_elim h9
+  obtain ⟨hrc, e8⟩ := require_ok hRc
+  have hrc0 : rc = 0 := by simpa using hrc
+  rw [hrc0] at hFind
+  simp only [tryFindProgramAddress] at hFind
+  obtain ⟨address, bump, hfound, hlen, e7⟩ :=
+    sysTryFindProgramAddress_ok_zero seeds 2 progId (seeds + 40) (seeds + 72) sa s7 hFind
+  rw [e8, e7] at hEq
+  obtain ⟨b, hb, hiff⟩ := pubkeyEq_spec (seeds + 40) (AccountView.keyPtr nf)
+    ((sa.writeBytes (seeds + 40) address).writeU8 (seeds + 72) bump)
+  rw [hb] at hEq
+  simp only [SvmStep.ok.injEq] at hEq
+  exact ⟨sa, seeds, address, bump, hfound, hlen, hiff.mp (by rw [hEq.1]; exact (require_ok hSame).1)⟩
+
 /-- **THEOREM (`markSpent_ok`)**: marking succeeds only if, when it is done, the system program no
     longer owns the nullifier's account, nor the second nullifier's when there is a second note.
     Whatever the calls into the system program did, the program looked after all of them. -/
@@ -1023,7 +1112,7 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg progId ix ixLen inR
       requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))) s = .ok () s ∧
       verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193)
-        (s.readU64 (ix + 225)) inRing (ix + 265) asset s = .ok () sv ∧
+        (s.readU64 (ix + 225)) inRing (ix + 265) asset (ix + offSealed) s = .ok () sv ∧
       insertLeaf pool (ix + 161) sv = .ok () si ∧
       insertLeaf pool (ix + 193) si = .ok () sj ∧
       markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second sj = .ok () sm ∧
@@ -1109,7 +1198,7 @@ theorem shieldedPool_pays_only_what_the_pairing_accepts
     (h : spendWith pool recipient nf nf2 payer sysProg progId ix ixLen inRing asset s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨_, sv, _, _, _, _, _, _, _, _, _, hVer, _⟩ := spendWith_steps h
-  exact verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ s sv hVer
+  exact verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ s sv hVer
 
 /-- **THEOREM (`shieldedPool_spends_against_a_recorded_root`)**: a spend succeeds only if the root
     it names is one of the roots the pool holds in its ring, in the state the instruction
@@ -1211,7 +1300,8 @@ theorem shieldedPool_spend_marks_the_nullifiers
     The second spend is taken in the state the first one left. That other instructions in
     between leave the account marked rests on the runtime: only this program can change an
     account it owns. That a nullifier has one account and no other rests on the runtime too: the
-    signed call in `claim` is allowed only for the address the nullifier's seeds derive.
+    program takes only the address the runtime derives from the nullifier
+    (`claim_takes_the_derived_account`), and the signed call in `claim` is allowed only for it.
     Both are tested on LiteSVM, not proved. The conditions say that addresses do not wrap and
     that the accounts come in the order the instruction gives them. -/
 theorem shieldedPool_no_double_spend
@@ -1291,8 +1381,8 @@ theorem tokenSpendBefore_steps
     (∃ p ∈ rootEntries (AccountView.dataPtr pool + offRoots)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233)) ∧
-    ∃ root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sa sv,
-      verifySpend root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sa =
+    ∃ root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sealed sa sv,
+      verifySpend root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset sealed sa =
         .ok () sv := by
   unfold tokenSpendBefore at h
   obtain ⟨_, s1, hLen, h1⟩ := bind_ok_elim h
@@ -1349,7 +1439,7 @@ theorem tokenSpendBefore_steps
   rw [e18] at hKnown
   subst hrc
   have hknown := (requireKnownRoot_ok _ _ _ _ s s19 rfl hKnown).2
-  exact ⟨hfresh, hfresh2, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, sv, hVer⟩
+  exact ⟨hfresh, hfresh2, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, _, sv, hVer⟩
 
 /-- A spend of tokens is its look for a second note, which changes nothing, then the steps
     before the mark, then the mark. -/
@@ -1416,8 +1506,8 @@ theorem shieldedPool_token_spend_pays_from_the_pools_authority
       SameKey s p (ix + 233)) ∧
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨_, _, _, hBefore, _⟩ := spendTokenWith_parts h
-  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, sa, sv, hVer⟩ := tokenSpendBefore_steps hBefore
-  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ sa sv hVer⟩
+  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, sa, sv, hVer⟩ := tokenSpendBefore_steps hBefore
+  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ sa sv hVer⟩
 
 /-- **THEOREM (`shieldedPool_no_double_spend_of_tokens`)**: once a spend of tokens has taken a
     nullifier's account, no spend of tokens that names that account succeeds, whatever token it

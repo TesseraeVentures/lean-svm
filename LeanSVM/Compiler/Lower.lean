@@ -655,7 +655,8 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.sysLogComputeUnits => some 0
   | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 => some 3
   | ``LeanSVM.sysMemcmp | ``LeanSVM.sysAltBn128GroupOp | ``LeanSVM.sysAltBn128Compression => some 4
-  | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC | ``LeanSVM.sysPoseidon => some 5
+  | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC | ``LeanSVM.sysPoseidon
+  | ``LeanSVM.sysTryFindProgramAddress => some 5
   | _ => none
 
 /-- Lower a `LetValue.const` call if it is a recognized Lean primitive or LeanSVM hardware intrinsic.
@@ -867,6 +868,15 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
     let r4 ← valToReg (vals.getD 4 .erased)
     let res ← freshVReg
     emit (.syscall (some res) "sol_poseidon" #[r0, r1, r2, r3, r4])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysTryFindProgramAddress =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let r3 ← valToReg (vals.getD 3 .erased)
+    let r4 ← valToReg (vals.getD 4 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_try_find_program_address" #[r0, r1, r2, r3, r4])
     return some (.ctorVal 0 #[.reg res, .erased])
   | ``LeanSVM.sysInvokeSignedC =>
     let r0 ← valToReg (vals.getD 0 .erased)
@@ -1158,7 +1168,7 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
         let (baseName, _) := stripRedArg n
         baseName == ``LeanSVM.sysGetClock || baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysInvokeSignedC ||
         baseName == ``LeanSVM.sysAltBn128GroupOp || baseName == ``LeanSVM.sysAltBn128Compression ||
-        baseName == ``LeanSVM.sysPoseidon
+        baseName == ``LeanSVM.sysPoseidon || baseName == ``LeanSVM.sysTryFindProgramAddress
       | _ => false
     hit || containsSyscall k
   | .jp d k => containsSyscall d.value || containsSyscall k

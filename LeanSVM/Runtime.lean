@@ -292,6 +292,12 @@ structure SvmState where
   altBn128Compression : UInt64 → List UInt8 → CryptoOutcome := fun _ _ => .refused
   /-- What `sol_poseidon` does with its parameters, its endianness and its input values. -/
   poseidon : UInt64 → UInt64 → List (List UInt8) → CryptoOutcome := fun _ _ _ => .refused
+  /-- What `sol_try_find_program_address` answers for a list of seeds and a program's address: the
+      address those seeds derive for that program with the highest last seed that gives one, and
+      that last seed. `none` when no last seed gives an address. The hash and the curve are not
+      modelled in Lean: it is a function, so the same seeds and the same program always have the
+      same answer, which is what a program relies on. The default finds nothing. -/
+  findProgramAddress : List (List UInt8) → List UInt8 → Option (List UInt8 × UInt8) := fun _ _ => none
 
 namespace SvmState
 
@@ -1152,6 +1158,59 @@ theorem sysPoseidon_ok_zero_iff (parameters endianness valsPtr valsLen resultPtr
       beq_iff_eq]
     exact ⟨fun h => ⟨UInt64.not_lt.mp hlen, h⟩, fun h => h.2⟩
 
+namespace ProgramAddress
+  /-- The most seeds an address is derived from. The runtime ends the program on more. -/
+  abbrev maxSeeds   : UInt64 := 16
+  /-- The most bytes one seed has. The runtime ends the program on more. -/
+  abbrev maxSeedLen : Nat := 32
+end ProgramAddress
+
+/-- The address the `seedsLen` seeds described at `seedsPtr` derive for the program whose address
+    is at `programIdPtr`, with the highest last seed that gives one, via
+    `sol_try_find_program_address(seeds, seeds_len, program_id, address, bump_seed)`. Writes the
+    32 bytes of the address at `addressPtr` and the last seed at `bumpPtr`, and returns `0`.
+    Returns `1` and writes nothing when no last seed gives an address. More than sixteen seeds, a
+    seed of more than 32 bytes, or a `bumpPtr` inside the 32 bytes at `addressPtr` end the
+    program, as in the runtime. -/
+@[noinline] def sysTryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
+    (s : SvmState) : SvmStep UInt64 :=
+  let seeds := s.readSlices seedsPtr seedsLen.toNat
+  if seedsLen > ProgramAddress.maxSeeds || seeds.any (fun seed => seed.length > ProgramAddress.maxSeedLen)
+      || (addressPtr ≤ bumpPtr && bumpPtr - addressPtr < 32) then
+    .err Err.invalidArgument s
+  else
+    match s.findProgramAddress seeds (s.readBytes programIdPtr 32) with
+    | some (address, bump) =>
+      if address.length == 32 then .ok 0 ((s.writeBytes addressPtr address).writeU8 bumpPtr bump)
+      else .ok 1 s
+    | none => .ok 1 s
+
+/-- **THEOREM (`sysTryFindProgramAddress_ok_zero`)**: when `sol_try_find_program_address` returns
+    `0`, the runtime's derivation answered an address of 32 bytes and a last seed for the seeds
+    and the program it was given, and those are what was written. -/
+theorem sysTryFindProgramAddress_ok_zero (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
+    (s s' : SvmState)
+    (h : sysTryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr s = .ok 0 s') :
+    ∃ address bump,
+      s.findProgramAddress (s.readSlices seedsPtr seedsLen.toNat) (s.readBytes programIdPtr 32) =
+        some (address, bump) ∧
+      address.length = 32 ∧
+      s' = (s.writeBytes addressPtr address).writeU8 bumpPtr bump := by
+  unfold sysTryFindProgramAddress at h
+  simp only at h
+  split at h
+  · cases h
+  · split at h
+    · next address bump hfound =>
+      split at h
+      · next hlen =>
+        simp only [SvmStep.ok.injEq, true_and] at h
+        exact ⟨address, bump, hfound, by simpa using hlen, h.symm⟩
+      · simp only [SvmStep.ok.injEq] at h
+        exact absurd h.1 (by decide)
+    · simp only [SvmStep.ok.injEq] at h
+      exact absurd h.1 (by decide)
+
 /-! ### Ergonomic `SolanaM` Wrappers -/
 
 @[inline] def loadU8  (ptr : Ptr) (off : UInt64 := 0) : SolanaM UInt8  := rawLoadU8  (ptr + off)
@@ -1179,5 +1238,8 @@ theorem sysPoseidon_ok_zero_iff (parameters endianness valsPtr valsLen resultPtr
   sysAltBn128Compression op inputPtr inputLen resultPtr
 @[inline] def poseidon (parameters endianness valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 :=
   sysPoseidon parameters endianness valsPtr valsLen resultPtr
+@[inline] def tryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64) :
+    SolanaM UInt64 :=
+  sysTryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr
 
 end LeanSVM
