@@ -9,7 +9,7 @@
   an X25519 key, and it is used again and again. Whoever makes a note for them picks a number
   of their own, the note's blinding, and the note's owner is Poseidon(key, blinding), so two
   notes for one holder do not look alike. A note's leaf in the pool's Merkle tree is
-  Poseidon(amount, owner, ring, asset). Spending it shows Poseidon(2, secret, the leaf's
+  Poseidon(amount, owner, ring, asset, data). Spending it shows Poseidon(2, secret, the leaf's
   index), its nullifier: the index is the note's own, so every note has its own nullifier.
 
   **A note reaches its holder in the transaction that makes it.** A deposit and a spend carry
@@ -44,6 +44,13 @@
   two new notes are in, so a ring decides if its notes may leave. `Examples.TimelockRing`
   is a ring whose notes move only from a given slot on.
 
+  **A note carries data for its ring**: one field element in its leaf, zero for a note that has
+  none. The pool gives it no meaning. A spend says in the open what data the notes it spends
+  carry and what data each new note carries, and the proof is bound to all three, so the ring
+  that is asked to sign reads them and decides. Two notes joined in one spend carry the same
+  data. `Examples.AllowlistRing` is a ring whose notes name a member, and it signs only for
+  members on its list.
+
   - **Deposit** takes the amount from the depositor and appends the leaf to a Poseidon Merkle
     tree of depth 20, kept in the pool account as its right-hand frontier. The program makes the
     leaf itself from the amount it took, so a note cannot hold more than was paid in.
@@ -53,8 +60,8 @@
     what is paid and the two new notes add up to both. A spend of one note gives zero for the
     second nullifier. The proof's one
     public input is Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf,
-    amount paid, recipient, ring of the notes spent, ring of the new notes, asset, the sealed
-    notes' hash), which the program computes from the instruction, the recipient account's
+    amount paid, recipient, the rings and their data, asset, what goes with the spend), which
+    the program computes from the instruction, the recipient account's
     address, the account that signed as the ring's authority and the mint. The root is one of the last 32 the pool has had, so a proof stays good while other
     people's deposits and spends land ahead of it. So a proof pays one amount to one recipient
     and leaves two notes, and nobody learns which note it spends. The two new leaves join the
@@ -77,7 +84,8 @@
     0 init           [pool (writable), the pool's authority (writable),     1 + the authority's last seed (u8)
                       system]
     1 deposit        [depositor (signer, writable), pool (writable),        1 + amount (u64) + the note's owner (32)
-                      system]                                                 + ring (32) + the note, sealed (88)
+                      system]                                                 + ring (32) + the note's data (32)
+                                                                              + the note, sealed (88)
     2 spend          [pool (writable), recipient (writable),                1 + -A (32) + B (64) + C (32) + nullifier (32)
                       the nullifier's account (writable),                     + two new leaves (32 each) + amount paid (u64)
                       the second nullifier's account (writable),              + the root the proof is for (32)
@@ -85,6 +93,8 @@
                       the account the fee is paid to (writable),              + the second nullifier (32), or zeros
                       and for a ringed note the ring's authority (signer)]    + the two new notes, sealed (88 each)
                                                                               + the fee (u64) + the last slot (u64)
+                                                                              + the data of the notes spent (32) and
+                                                                                of each new note (32 each)
     3 deposit tokens [depositor (signer), pool (writable),                  as for 1
                       the depositor's token account (writable),
                       the pool's token account (writable), mint,
@@ -161,14 +171,19 @@ abbrev nullifierTag  : UInt32 := 0x6c6c756e
 /-- A note sealed to its holder: HPKE's 32-byte encapsulated key, the 40 bytes of the amount and
     the blinding, and the cipher's 16-byte tag. -/
 abbrev sealedLen : UInt64 := 88
-/-- A deposit's data: its first byte, the amount, the owner, the ring and one sealed note. -/
-abbrev depositLen : UInt64 := 161
-/-- A spend's data: 329 bytes of proof and public values, two sealed notes, the fee and the last
-    slot the spend is good in. -/
-abbrev spendLen  : UInt64 := 521
-abbrev offSealed : UInt64 := 329
-abbrev offFee    : UInt64 := 505
-abbrev offExpiry : UInt64 := 513
+/-- A deposit's data: its first byte, the amount, the owner, the ring, the note's data for its
+    ring and one sealed note. -/
+abbrev depositLen : UInt64 := 193
+/-- A spend's data: 329 bytes of proof and public values, two sealed notes, the fee, the last
+    slot the spend is good in, and the data of the notes spent and of each new note. -/
+abbrev spendLen    : UInt64 := 617
+abbrev offOutRing  : UInt64 := 265
+abbrev offSealed   : UInt64 := 329
+abbrev offFee      : UInt64 := 505
+abbrev offExpiry   : UInt64 := 513
+abbrev offInData   : UInt64 := 521
+abbrev offOutData1 : UInt64 := 553
+abbrev offOutData2 : UInt64 := 585
 /-- What goes with a spend in its data, hashed with the fee's account: the two sealed notes, the
     fee and the last slot, 192 bytes from `offSealed` on. -/
 abbrev attachedLen : UInt64 := 192
@@ -355,23 +370,25 @@ decreasing_by
 
 /-! ### Deposit -/
 
-/-- The leaf of a note of `amount` of this asset for this owner in this ring,
-    Poseidon(amount, owner, ring, asset), appended to the tree. The amount is the one the pool
-    took, so the note holds no more than was paid. -/
-@[noinline] def depositNote (pool holderKey ring asset amount : UInt64) : SolanaM Unit := do
-  let buf ← stackAlloc 128
+/-- The leaf of a note of `amount` of this asset for this owner, in this ring and with this
+    data for it, Poseidon(amount, owner, ring, asset, data), appended to the tree. The amount is
+    the one the pool took, so the note holds no more than was paid. -/
+@[noinline] def depositNote (pool owner ring asset data amount : UInt64) : SolanaM Unit := do
+  let buf ← stackAlloc 144
   writeAmountField buf amount
   storeU64 buf 32 buf
   storeU64 buf 40 32
-  storeU64 buf 48 holderKey
+  storeU64 buf 48 owner
   storeU64 buf 56 32
   storeU64 buf 64 ring
   storeU64 buf 72 32
   storeU64 buf 80 asset
   storeU64 buf 88 32
-  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian (buf + 32) 4 (buf + 96)
+  storeU64 buf 96 data
+  storeU64 buf 104 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian (buf + 32) 5 (buf + 112)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
-  insertLeaf pool (buf + 96)
+  insertLeaf pool (buf + 112)
 
 def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   SolanaM.require (ixLen == depositLen) Err.invalidInstructionData
@@ -389,7 +406,7 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   CPI.systemTransfer sysProg depositor pool amount
   let sol ← stackAlloc 32
   writeZeroField sol
-  depositNote pool (ix + 9) (ix + 41) sol amount
+  depositNote pool (ix + 9) (ix + 41) sol (ix + 73) amount
 
 /-! ### Tokens -/
 
@@ -446,7 +463,7 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   SolanaM.require (received != 0) errAmount
   let asset ← stackAlloc 32
   hashAddress (AccountView.keyPtr mint) asset
-  depositNote pool (ix + 9) (ix + 41) asset received
+  depositNote pool (ix + 9) (ix + 41) asset (ix + 73) received
 
 /-- Pay tokens out of the pool's token account, with the pool's authority signing. Nothing is
     paid on a private transfer, and no call is made. -/
@@ -576,13 +593,32 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   let now ← loadU64 clock 0
   SolanaM.require (now <= expiry) errExpired
 
+/-- The rings of a spend and their data as one field element at `dst`: Poseidon(ring of the
+    notes spent, ring of the new notes, data of the notes spent, data of the first new note,
+    data of the second). The ring of the notes spent is the one the program worked out from who
+    signed. The other four are in the instruction, where a ring that is asked to sign reads
+    them. -/
+@[noinline] def hashRings (inRing ix dst : Ptr) : SolanaM Unit := do
+  let vals ← stackAlloc 80
+  storeU64 vals 0  inRing
+  storeU64 vals 8  32
+  storeU64 vals 16 (ix + offOutRing)
+  storeU64 vals 24 32
+  storeU64 vals 32 (ix + offInData)
+  storeU64 vals 40 32
+  storeU64 vals 48 (ix + offOutData1)
+  storeU64 vals 56 32
+  storeU64 vals 64 (ix + offOutData2)
+  storeU64 vals 72 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 5 dst
+  SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
+
 /-- Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf, amount paid,
-    recipient, ring of the notes spent, ring of the new notes, asset, what goes with the spend),
-    written where the multiplication reads its scalar. The amount paid is what the recipient
-    gets and the fee together. An address is 32 bytes and a field element is a little
-    less, so the recipient goes in as two halves of 16 bytes, each a 32-byte big-endian number. -/
-@[noinline] def hashPublicInput
-    (root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset attachedHash mulIn : UInt64) :
+    recipient, the rings and their data, asset, what goes with the spend), written where the
+    multiplication reads its scalar. The amount paid is what the recipient gets and the fee
+    together. An address is 32 bytes and a field element is a little less, so the recipient
+    goes in as two halves of 16 bytes, each a 32-byte big-endian number. -/
+@[noinline] def hashPublicInput (ix recipient amount rings asset attachedHash mulIn : UInt64) :
     SolanaM Unit := do
   let buf ← stackAlloc 96
   let key := AccountView.keyPtr recipient
@@ -599,16 +635,16 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 buf 48 k2
   storeU64 buf 56 k3
   writeAmountField (buf + 64) amount
-  let vals ← stackAlloc 192
-  storeU64 vals 0  root
+  let vals ← stackAlloc 176
+  storeU64 vals 0  (ix + 233)
   storeU64 vals 8  32
-  storeU64 vals 16 nullifier
+  storeU64 vals 16 (ix + 129)
   storeU64 vals 24 32
-  storeU64 vals 32 nullifier2
+  storeU64 vals 32 (ix + 297)
   storeU64 vals 40 32
-  storeU64 vals 48 out1
+  storeU64 vals 48 (ix + 161)
   storeU64 vals 56 32
-  storeU64 vals 64 out2
+  storeU64 vals 64 (ix + 193)
   storeU64 vals 72 32
   storeU64 vals 80 (buf + 64)
   storeU64 vals 88 32
@@ -616,33 +652,31 @@ def handleDepositToken (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 vals 104 32
   storeU64 vals 112 (buf + 32)
   storeU64 vals 120 32
-  storeU64 vals 128 inRing
+  storeU64 vals 128 rings
   storeU64 vals 136 32
-  storeU64 vals 144 outRing
+  storeU64 vals 144 asset
   storeU64 vals 152 32
-  storeU64 vals 160 asset
+  storeU64 vals 160 attachedHash
   storeU64 vals 168 32
-  storeU64 vals 176 attachedHash
-  storeU64 vals 184 32
-  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 12 (mulIn + 64)
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 11 (mulIn + 64)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
 
-/-- The proof at `proof` shows a note of the tree with this root and this nullifier, and a
-    second one with the second nullifier unless that is zero, in the ring `inRing` and of the
-    asset `asset`. Their amounts are `amount` and the amounts of the two new leaves together,
-    which are in the ring `outRing` and of the same asset, for this recipient, and it was made
-    for what goes with the spend at `attached` and for this account for the fee. -/
-@[noinline] def verifySpend
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached relayer : UInt64) :
-    SolanaM Unit := do
+/-- The proof in the spend's data at `ix` shows a note of the tree with the root and the
+    nullifier the data names, and a second one with the second nullifier unless that is zero,
+    in the ring `inRing` and of the asset `asset`, carrying the data the instruction says. Their
+    amounts are `amount` and the amounts of the two new leaves together, which are in the ring
+    and carry the data the instruction says and are of the same asset, for this recipient, and
+    it was made for what goes with the spend and for this account for the fee. -/
+@[noinline] def verifySpend (ix recipient relayer amount inRing asset : UInt64) : SolanaM Unit := do
   let pairing ← stackAlloc 768
   let mulIn ← stackAlloc 96
   let addIn ← stackAlloc 128
-  let attachedHash ← stackAlloc 32
+  let hashes ← stackAlloc 64
   Examples.ShieldedPoolKey.write pairing mulIn addIn
-  hashAttached attached relayer attachedHash
-  hashPublicInput root recipient nullifier nullifier2 out1 out2 amount inRing outRing asset attachedHash mulIn
-  Examples.PrivateSpend.loadProof proof pairing
+  hashAttached (ix + offSealed) relayer hashes
+  hashRings inRing ix (hashes + 32)
+  hashPublicInput ix recipient amount (hashes + 32) asset hashes mulIn
+  Examples.PrivateSpend.loadProof (ix + 1) pairing
   Examples.PrivateSpend.prepareInput pairing mulIn addIn
   Examples.PrivateSpend.checkPairing pairing
 
@@ -687,8 +721,7 @@ def spendWith (pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRin
   let newTo ← checkedAdd64 toBal amount
   let expiry ← rawLoadU64 (ix + offExpiry)
   requireNotExpired expiry
-  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) total inRing
-    (ix + 265) asset (ix + offSealed) relayer
+  verifySpend ix recipient relayer total inRing asset
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   markSpent sysProg payer nf nf2 progId (ix + 129) (ix + 297) second
@@ -749,8 +782,7 @@ def tokenSpendBefore
   let total ← checkedAdd64 amount fee
   let asset ← stackAlloc 32
   hashAddress (AccountView.keyPtr mint) asset
-  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193) total inRing
-    (ix + 265) asset (ix + offSealed) relayer
+  verifySpend ix recipient relayer total inRing asset
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   payTokens pool vault mint recipient authority tokProg amount
@@ -823,20 +855,18 @@ theorem byteSwap64_example : byteSwap64 0x0102030405060708 = 0x0807060504030201 
 
 /-- **THEOREM (`verifySpend_ok`)**: the proof check succeeds only if the runtime's pairing
     function answered one for the pairing buffer. -/
-theorem verifySpend_ok
-    (root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached relayer : UInt64)
-    (s s' : SvmState)
-    (h : verifySpend root recipient proof nullifier nullifier2 out1 out2 amount inRing outRing asset attached
-      relayer s = .ok () s') :
+theorem verifySpend_ok (ix recipient relayer amount inRing asset : UInt64) (s s' : SvmState)
+    (h : verifySpend ix recipient relayer amount inRing asset s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   unfold verifySpend at h
   obtain ⟨pairing, _, _, h1⟩ := bind_ok_elim h
   obtain ⟨mulIn, _, _, h2⟩ := bind_ok_elim h1
   obtain ⟨addIn, _, _, h3⟩ := bind_ok_elim h2
-  obtain ⟨sealedHash, _, _, h3b⟩ := bind_ok_elim h3
+  obtain ⟨hashes, _, _, h3b⟩ := bind_ok_elim h3
   obtain ⟨_, _, _, h4⟩ := bind_ok_elim h3b
   obtain ⟨_, _, _, h4b⟩ := bind_ok_elim h4
-  obtain ⟨_, _, _, h5⟩ := bind_ok_elim h4b
+  obtain ⟨_, _, _, h4c⟩ := bind_ok_elim h4b
+  obtain ⟨_, _, _, h5⟩ := bind_ok_elim h4c
   obtain ⟨_, _, _, h6⟩ := bind_ok_elim h5
   obtain ⟨_, s1, _, h7⟩ := bind_ok_elim h6
   exact ⟨pairing, s1, checkPairing_ok pairing s1 s' h7⟩
@@ -1256,8 +1286,7 @@ theorem spendWith_steps {pool recipient nf nf2 payer sysProg relayer progId ix i
       requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))) s = .ok () s ∧
       requireNotExpired (s.readU64 (ix + offExpiry)) s = .ok () se ∧
-      verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 297) (ix + 161) (ix + 193)
-        (s.readU64 (ix + 225) + s.readU64 (ix + offFee)) inRing (ix + 265) asset (ix + offSealed) relayer
+      verifySpend ix recipient relayer (s.readU64 (ix + 225) + s.readU64 (ix + offFee)) inRing asset
         se = .ok () sv ∧
       insertLeaf pool (ix + 161) sv = .ok () si ∧
       insertLeaf pool (ix + 193) si = .ok () sj ∧
@@ -1360,7 +1389,7 @@ theorem shieldedPool_pays_only_what_the_pairing_accepts
     (h : spendWith pool recipient nf nf2 payer sysProg relayer progId ix ixLen inRing asset s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨_, se, sv, _, _, _, _, _, _, _, _, _, _, _, hVer, _⟩ := spendWith_steps h
-  exact verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ _ se sv hVer
+  exact verifySpend_ok _ _ _ _ _ _ se sv hVer
 
 /-- **THEOREM (`shieldedPool_spends_against_a_recorded_root`)**: a spend succeeds only if the root
     it names is one of the roots the pool holds in its ring, in the state the instruction
@@ -1561,9 +1590,8 @@ theorem tokenSpendBefore_steps
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233)) ∧
     (StackHoldsClock s → s.slot ≤ s.readU64 (ix + offExpiry)) ∧
-    ∃ root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset attached relayer' sa sv,
-      verifySpend root recipient' proof nullifier nullifier2 out1 out2 amount inRing' outRing asset attached
-        relayer' sa = .ok () sv := by
+    ∃ ix' recipient' relayer' amount inRing' asset sa sv,
+      verifySpend ix' recipient' relayer' amount inRing' asset sa = .ok () sv := by
   unfold tokenSpendBefore at h
   obtain ⟨_, s1, hLen, h1⟩ := bind_ok_elim h
   obtain ⟨_, s2, hPool, h2⟩ := bind_ok_elim h1
@@ -1629,7 +1657,7 @@ theorem tokenSpendBefore_steps
   rw [e20] at hExp
   subst hexp
   exact ⟨hfresh, hfresh2, hours, hknown, fun hsp => requireNotExpired_ok hsp hExp,
-    _, _, _, _, _, _, _, _, _, _, _, _, _, _, sv, hVer⟩
+    _, _, _, _, _, _, _, sv, hVer⟩
 
 /-- A spend of tokens is its look for a second note, which changes nothing, then the steps
     before the mark, then the mark. -/
@@ -1691,9 +1719,8 @@ theorem shieldedPool_token_spend_pays_from_the_pools_authority
       SameKey s p (ix + 233)) ∧
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨_, _, _, hBefore, _⟩ := spendTokenWith_parts h
-  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, _, _, _, _, _, _, _, sa, sv, hVer⟩ :=
-    tokenSpendBefore_steps hBefore
-  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ _ _ _ _ _ _ _ sa sv hVer⟩
+  obtain ⟨_, _, hours, hknown, _, _, _, _, _, _, _, sa, sv, hVer⟩ := tokenSpendBefore_steps hBefore
+  exact ⟨hours, hknown, verifySpend_ok _ _ _ _ _ _ sa sv hVer⟩
 
 /-- **THEOREM (`shieldedPool_token_spend_only_until_its_last_slot`)**: a spend of tokens succeeds
     only if the clock's slot is not past the last slot it names. -/

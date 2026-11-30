@@ -10,3 +10,5 @@ import Examples.CompilerRegression
 import Examples.PrivateSpend
 import Examples.ShieldedPool
 import Examples.TimelockRing
+import Examples.Ring
+import Examples.AllowlistRing

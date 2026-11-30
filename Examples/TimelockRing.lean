@@ -12,7 +12,8 @@
 
   **This ring.** A config account holds the slot from which the ring's notes may move and the
   address of the pool it works with. The authority is the program address with the seeds
-  "ring", the config's address and one byte the config keeps, so each config is its own ring.
+  "ring" and the config's address, which the program asks the runtime for when the config is
+  written, so each config is its own ring.
   A spend through the ring carries the pool's own instruction data, unchanged, and the pool's
   own accounts in the pool's order, for a note of SOL or of a token alike. The pool checks
   the proof as it does for any spend. Each of the pool's accounts is passed once, so a
@@ -23,7 +24,7 @@
   account is created and initialised in one transaction, by whoever makes the ring.
 
   Instructions:
-    0 init       [config (writable)]                          1 + slot (u64) + pool program (32) + byte (u8)
+    0 init       [config (writable)]                          1 + slot (u64) + pool program (32)
     2 or 4 spend [config, authority, pool program,            the pool's data for its instruction 2,
                   then the pool's accounts for that spend]    a spend of SOL, or 4, a spend of tokens
 
@@ -37,6 +38,7 @@
 -/
 import LeanSVM
 import Examples.ShieldedPool
+import Examples.Ring
 
 open LeanSVM
 open LeanSVM.CPI (bind_ok_elim)
@@ -51,15 +53,8 @@ abbrev offUnlock : UInt64 := 8
 abbrev offPool   : UInt64 := 16
 abbrev offBump   : UInt64 := 48
 
-/-- "ring" as the four bytes of a little-endian word: the first seed of the authority. -/
-abbrev authorityTag : UInt32 := 0x676e6972
-
 abbrev errLocked : UInt64 := Err.custom 20
 abbrev errClock  : UInt64 := Err.custom 21
-
-/-- The most accounts of the pool's a spend through the ring passes on. A spend of tokens has
-    eleven. -/
-abbrev maxForwarded : UInt64 := 12
 
 /-- The config account is this program's, of the config's size and passed once. -/
 @[noinline] def requireConfig (config progId : Ptr) : SolanaM Unit := do
@@ -70,14 +65,15 @@ abbrev maxForwarded : UInt64 := 12
   SolanaM.require (len == configLen) Err.invalidAccountData
 
 def handleInit (config progId ix ixLen : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 42) Err.invalidInstructionData
+  SolanaM.require (ixLen == 41) Err.invalidInstructionData
   requireConfig config progId
   let writable ← AccountView.isWritable config
   SolanaM.require writable Err.invalidAccountData
   let done ← AccountView.readDataU64 config offInit
   SolanaM.require (done == 0) Err.accountAlreadyInitialized
   let unlock ← rawLoadU64 (ix + 1)
-  let bump ← loadU8 ix 41
+  let address ← stackAlloc 32
+  let bump ← Examples.Ring.findAuthority config progId address
   AccountView.writeDataU64 config offUnlock unlock
   pubkeyCopy (AccountView.dataPtr config + offPool) (ix + 9)
   AccountView.writeDataU8 config offBump bump
@@ -93,62 +89,6 @@ def handleInit (config progId ix ixLen : Ptr) : SolanaM Unit := do
   let now ← loadU64 clock 0
   SolanaM.require (now >= unlock) errLocked
 
-/-- Write the pool's accounts for the call, `remaining` of them from `acc` on: each goes on as
-    it came, writable or signing as the transaction has it, and each is passed once. -/
-def forwardAccounts (acc metas infos remaining : UInt64) : SolanaM Unit := do
-  if h : remaining == 0 then return ()
-  else
-    AccountView.requireNonDup acc
-    let writable ← rawLoadU8 (acc + ABI.accIsWritableOffset)
-    let signer ← rawLoadU8 (acc + ABI.accIsSignerOffset)
-    CPI.writeMeta metas acc writable signer
-    CPI.writeAccountInfo infos acc
-    let next ← AccountView.nextCursor acc
-    forwardAccounts next (metas + 16) (infos + 56) (remaining - 1)
-termination_by remaining.toNat
-decreasing_by
-  have hne : remaining.toNat ≠ 0 := by
-    intro hz
-    have h0 : remaining = 0 := UInt64.toNat_inj.mp (by rw [hz]; rfl)
-    exact h (by rw [h0]; rfl)
-  have h1 : (1 : UInt64).toNat = 1 := rfl
-  change (remaining - 1).toNat < remaining.toNat
-  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega)), h1]
-  omega
-
-/-- The call into the pool, with the ring's authority signing. The pool's `count` accounts from
-    `first` on go to it in the order they came, and the authority after them, where the pool
-    looks for a ring's authority. -/
-@[noinline] def callPool (config authority poolProgram first count ix ixLen : UInt64) : SolanaM Unit := do
-  SolanaM.require (count >= 1) Err.notEnoughAccountKeys
-  SolanaM.require (count <= maxForwarded) Err.invalidArgument
-  AccountView.requireNonDup authority
-  -- 40 for the instruction, 208 for thirteen metas, 728 for thirteen account infos, 72 for the seeds
-  let buf ← stackAlloc 1048
-  let metas := buf + 40
-  let infos := buf + 248
-  let sbuf  := buf + 976
-  forwardAccounts first metas infos count
-  CPI.writeMeta (metas + count * 16) authority 0 1
-  CPI.writeAccountInfo (infos + count * 56) authority
-  CPI.writeInstruction buf (AccountView.keyPtr poolProgram) metas (count + 1) ix ixLen
-  -- The authority's seeds: "ring", the config's address, the config's byte.
-  let bump ← AccountView.readDataU8 config offBump
-  let seedsArr   := sbuf + 8
-  let signersArr := sbuf + 56
-  storeU32 sbuf 0 authorityTag
-  storeU8  sbuf 4 bump
-  storeU64 seedsArr 0  sbuf
-  storeU64 seedsArr 8  4
-  storeU64 seedsArr 16 (AccountView.keyPtr config)
-  storeU64 seedsArr 24 32
-  storeU64 seedsArr 32 (sbuf + 4)
-  storeU64 seedsArr 40 1
-  storeU64 signersArr 0 seedsArr
-  storeU64 signersArr 8 3
-  let rc ← sysInvokeSignedC buf infos (count + 1) signersArr 1
-  SolanaM.require (rc == 0) rc
-
 /-- A spend through the ring. Every check comes before the clock is read, and the call into the
     pool comes last. -/
 def spendVia (config authority poolProgram first count progId ix ixLen : UInt64) : SolanaM Unit := do
@@ -159,7 +99,8 @@ def spendVia (config authority poolProgram first count progId ix ixLen : UInt64)
   let same ← pubkeyEq (AccountView.keyPtr poolProgram) (AccountView.dataPtr config + offPool)
   SolanaM.require same Err.incorrectProgramId
   requireUnlocked config
-  callPool config authority poolProgram first count ix ixLen
+  let bump ← AccountView.readDataU8 config offBump
+  Examples.Ring.callPool config authority poolProgram first count ix ixLen bump
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, config, ix, progId) ← Input.parseIxOnly input

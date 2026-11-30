@@ -15,23 +15,27 @@ func TestASealedNoteOpensForItsHolderAndNobodyElse(t *testing.T) {
 	if len(sealed) != sealedLen {
 		t.Fatalf("a sealed note is %d bytes, not %d", len(sealed), sealedLen)
 	}
-	got, ok := alice.open(sealed, n.leaf(), n.ring, n.asset)
+	got, ok := alice.open(sealed, n.leaf(), n.ring, n.asset, n.data)
 	if !ok || got.amount.Cmp(n.amount) != 0 || got.blinding.Cmp(n.blinding) != 0 {
 		t.Fatal("the note did not open for its holder to what it was made with")
 	}
-	if _, ok := bob.open(sealed, n.leaf(), n.ring, n.asset); ok {
+	if _, ok := bob.open(sealed, n.leaf(), n.ring, n.asset, n.data); ok {
 		t.Fatal("the note opened for someone else")
 	}
 	for _, at := range []int{0, 31, 32, sealedLen - 1} {
 		changed := append([]byte{}, sealed...)
 		changed[at] ^= 1
-		if _, ok := alice.open(changed, n.leaf(), n.ring, n.asset); ok {
+		if _, ok := alice.open(changed, n.leaf(), n.ring, n.asset, n.data); ok {
 			t.Fatalf("the note still opened with byte %d changed", at)
 		}
 	}
 	// A note that opens but is not the leaf on chain is not the holder's note.
-	if _, ok := alice.open(sealed, big.NewInt(7), n.ring, n.asset); ok {
+	if _, ok := alice.open(sealed, big.NewInt(7), n.ring, n.asset, n.data); ok {
 		t.Fatal("the note was taken for a leaf it is not")
+	}
+	// A note's data for its ring is in its leaf: with other data, it is another leaf.
+	if n.carrying(big.NewInt(9)).leaf().Cmp(n.leaf()) == 0 {
+		t.Fatal("a note's data is not in its leaf")
 	}
 	// Sealing twice gives two different texts, so the chain cannot tell two notes for one holder.
 	if string(n.seal()) == string(sealed) {

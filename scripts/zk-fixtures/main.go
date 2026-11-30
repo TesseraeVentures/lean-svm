@@ -5,7 +5,7 @@
 //	Examples/PrivateSpendKey.lean            a Groth16 verifying key, as constants
 //	svm-runner/src/private_spend_fixture.rs  one proof, with its commitment and nullifier
 //	Examples/ShieldedPoolKey.lean            the pool's key, and its tree's empty hashes
-//	svm-runner/src/shielded_pool_fixture.rs  deposits, and proofs of nine spends, with their notes sealed
+//	svm-runner/src/shielded_pool_fixture.rs  deposits, and proofs of twelve spends, with their notes sealed
 //
 // Both circuits are about a note that only its holder can spend.
 //
@@ -17,9 +17,9 @@
 //     used again and again. A holder has a secret, and their key is Poseidon(1, secret). Whoever
 //     makes a note for them picks a number of their own, the note's blinding, and the note's owner
 //     is Poseidon(key, blinding), so two notes for one holder do not look alike. A note's leaf in
-//     the pool's Merkle tree is Poseidon(amount, owner, ring, asset), where ring is zero for a
-//     note in no ring, and asset is zero for SOL and Poseidon of the two halves of the mint's
-//     address for a token. Spending a note shows Poseidon(2, secret, the leaf's index), its
+//     the pool's Merkle tree is Poseidon(amount, owner, ring, asset, data), where ring is zero
+//     for a note in no ring, asset is zero for SOL and Poseidon of the two halves of the mint's
+//     address for a token, and data is a number of the ring's own, zero for a note that has none. Spending a note shows Poseidon(2, secret, the leaf's index), its
 //     nullifier: the index is the note's own, so every note has its own nullifier, whatever
 //     whoever made it chose.
 //
@@ -27,8 +27,9 @@
 //     saying which, pays any part of them out in the open (possibly nothing), and leaves the rest
 //     in two new notes of the same asset whose amounts add up. Its one public input is
 //     Poseidon(root, nullifier, second nullifier, first new leaf, second new leaf, amount paid,
-//     recipient, ring of the notes spent, ring of the new notes, asset, what goes with the
-//     spend). The second nullifier is zero when one note is spent. With nothing paid out it is a
+//     recipient, the rings and their data, asset, what goes with the spend). The rings and their
+//     data are one number: Poseidon(ring of the notes spent, ring of the new notes, data of the
+//     notes spent, data of the first new note, data of the second). The second nullifier is zero when one note is spent. With nothing paid out it is a
 //     private transfer: the chain sees nullifiers and two leaves, and no amount.
 //
 //     What goes with the spend is the two new notes, encrypted to their holders, the fee of
@@ -42,6 +43,11 @@
 //     public input. The pool spends a ringed note only when the ring's authority signs, which
 //     only the ring's program can make it do. Examples.TimelockRing is such a program: its notes
 //     move only from a given slot on.
+//
+//     A note carries data for its ring, which the ring reads when the note is spent or made:
+//     the pool shows it and gives it no meaning. Examples.AllowlistRing is a ring whose notes
+//     name a member, the hash of a wallet's address. It moves a note only when that member signs
+//     and is on its list, and lets new notes in the ring name only members.
 //
 // A note reaches its holder in the transaction that makes it. A holder's address is their key
 // and an X25519 key. The note's amount and blinding are encrypted to that key with HPKE (RFC
@@ -61,7 +67,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
@@ -129,6 +137,9 @@ type Transact struct {
 	OutOwner2   frontend.Variable
 	InRing      frontend.Variable
 	OutRing     frontend.Variable
+	InData      frontend.Variable
+	OutData1    frontend.Variable
+	OutData2    frontend.Variable
 	Asset       frontend.Variable
 	Root        frontend.Variable
 	RecipientHi frontend.Variable
@@ -150,14 +161,14 @@ func rootOf(api frontend.API, leaf, index frontend.Variable, path [depth]fronten
 
 func (c *Transact) Define(api frontend.API) error {
 	owner := gnarksdk.Poseidon(api, gnarksdk.Poseidon(api, holderDomain, c.Secret), c.Blinding)
-	leaf := gnarksdk.Poseidon(api, c.Amount, owner, c.InRing, c.Asset)
+	leaf := gnarksdk.Poseidon(api, c.Amount, owner, c.InRing, c.Asset, c.InData)
 	// The nullifier is the secret's and the leaf's index's, so no two notes share one.
 	nullifier := gnarksdk.Poseidon(api, nullifierDomain, c.Secret, c.Index)
-	// The second note is of the same asset and in the same ring. It is another note: its
-	// nullifier is not the first one's, so no note is counted twice in one spend.
+	// The second note is of the same asset, in the same ring and with the same data. It is another
+	// note: its nullifier is not the first one's, so no note is counted twice in one spend.
 	api.AssertIsBoolean(c.Used2)
 	owner2 := gnarksdk.Poseidon(api, gnarksdk.Poseidon(api, holderDomain, c.Secret2), c.Blinding2)
-	leaf2 := gnarksdk.Poseidon(api, c.Amount2, owner2, c.InRing, c.Asset)
+	leaf2 := gnarksdk.Poseidon(api, c.Amount2, owner2, c.InRing, c.Asset, c.InData)
 	nullifier2 := gnarksdk.Poseidon(api, nullifierDomain, c.Secret2, c.Index2)
 	api.AssertIsDifferent(nullifier, nullifier2)
 	// A second note that is not used holds nothing.
@@ -171,16 +182,19 @@ func (c *Transact) Define(api frontend.API) error {
 	api.ToBinary(c.OutAmount1, amountBits)
 	api.ToBinary(outAmount2, amountBits)
 	// The two new notes are of the asset of the notes spent, so no asset turns into another.
-	out1 := gnarksdk.Poseidon(api, c.OutAmount1, c.OutOwner1, c.OutRing, c.Asset)
-	out2 := gnarksdk.Poseidon(api, outAmount2, c.OutOwner2, c.OutRing, c.Asset)
+	out1 := gnarksdk.Poseidon(api, c.OutAmount1, c.OutOwner1, c.OutRing, c.Asset, c.OutData1)
+	out2 := gnarksdk.Poseidon(api, outAmount2, c.OutOwner2, c.OutRing, c.Asset, c.OutData2)
 	// rootOf reads the index as 20 bits, so the index in the nullifier is a leaf's index.
 	api.AssertIsEqual(rootOf(api, leaf, c.Index, c.Path), c.Root)
 	// A second note that is used is in the same tree.
 	api.AssertIsEqual(api.Mul(c.Used2, api.Sub(rootOf(api, leaf2, c.Index2, c.Path2), c.Root)), 0)
 	// What goes with the spend is only bound here: the circuit says nothing else about it.
+	// The rings and their data go in as one number, so that the public input stays within the
+	// twelve values the runtime's Poseidon takes.
+	rings := gnarksdk.Poseidon(api, c.InRing, c.OutRing, c.InData, c.OutData1, c.OutData2)
 	api.AssertIsEqual(c.PublicHash,
 		gnarksdk.Poseidon(api, c.Root, nullifier, api.Mul(c.Used2, nullifier2), out1, out2, c.Paid,
-			c.RecipientHi, c.RecipientLo, c.InRing, c.OutRing, c.Asset, c.With))
+			c.RecipientHi, c.RecipientLo, rings, c.Asset, c.With))
 	return nil
 }
 
@@ -330,7 +344,8 @@ func leanFile(name, what, body string) string {
 
 func rustFile(what, body string) string {
 	return "//! " + what + ", written by scripts/zk-fixtures.\n" +
-		"//! Do not edit by hand: run the command.\n\n" + body
+		"//! Do not edit by hand: run the command.\n" +
+		"#![allow(dead_code)]\n\n" + body
 }
 
 func write(root string, parts []string, text string) error {
@@ -490,7 +505,9 @@ type note struct {
 	amount      *big.Int
 	blinding    *big.Int
 	ring, asset *big.Int
-	index       int
+	// data is the note's number for its ring, zero when it has none.
+	data  *big.Int
+	index int
 }
 
 // newNote is a note for a holder, with a blinding nobody else has used.
@@ -499,11 +516,17 @@ func newNote(to wallet, amount, ring, asset *big.Int) note {
 	if err != nil {
 		panic(err)
 	}
-	return note{holder: to, amount: amount, blinding: blinding, ring: ring, asset: asset, index: -1}
+	return note{holder: to, amount: amount, blinding: blinding, ring: ring, asset: asset, data: big.NewInt(0), index: -1}
+}
+
+// carrying is the note with this data for its ring.
+func (n note) carrying(data *big.Int) note {
+	n.data = data
+	return n
 }
 
 func (n note) owner() *big.Int { return hash(n.holder.key(), n.blinding) }
-func (n note) leaf() *big.Int  { return hash(n.amount, n.owner(), n.ring, n.asset) }
+func (n note) leaf() *big.Int  { return hash(n.amount, n.owner(), n.ring, n.asset, n.data) }
 func (n note) nullifier() *big.Int {
 	return hash(big.NewInt(nullifierDomain), n.holder.secret, big.NewInt(int64(n.index)))
 }
@@ -535,9 +558,9 @@ func (n note) seal() []byte {
 }
 
 // open is what a holder does with a note they see on chain: try their key on it. The note is
-// theirs if it opens and the leaf it gives is the leaf on chain. The ring and the asset are in
-// the open on chain.
-func (h wallet) open(sealed []byte, leaf, ring, asset *big.Int) (note, bool) {
+// theirs if it opens and the leaf it gives is the leaf on chain. The ring, the asset and the
+// data are in the open on chain.
+func (h wallet) open(sealed []byte, leaf, ring, asset, data *big.Int) (note, bool) {
 	key, err := hpke.NewDHKEMPrivateKey(h.view)
 	if err != nil {
 		panic(err)
@@ -546,7 +569,7 @@ func (h wallet) open(sealed []byte, leaf, ring, asset *big.Int) (note, bool) {
 	if err != nil || len(plain) != 40 {
 		return note{}, false
 	}
-	n := note{holder: h, amount: new(big.Int).SetBytes(plain[:8]), blinding: new(big.Int).SetBytes(plain[8:]), ring: ring, asset: asset, index: -1}
+	n := note{holder: h, amount: new(big.Int).SetBytes(plain[:8]), blinding: new(big.Int).SetBytes(plain[8:]), ring: ring, asset: asset, data: data, index: -1}
 	return n, n.leaf().Cmp(leaf) == 0
 }
 
@@ -639,7 +662,7 @@ func run(root string) error {
 	// nobody else.
 	read := func(n note, sealed []byte) error {
 		for _, h := range everyone {
-			got, ok := h.open(sealed, n.leaf(), n.ring, n.asset)
+			got, ok := h.open(sealed, n.leaf(), n.ring, n.asset, n.data)
 			if ok != (h.secret.Cmp(n.holder.secret) == 0) {
 				return fmt.Errorf("a sealed note opened for the wrong holder, or not for its own")
 			}
@@ -650,7 +673,7 @@ func run(root string) error {
 		// One byte changed, and it opens for nobody.
 		changed := append([]byte{}, sealed...)
 		changed[sealedLen-1] ^= 1
-		if _, ok := n.holder.open(changed, n.leaf(), n.ring, n.asset); ok {
+		if _, ok := n.holder.open(changed, n.leaf(), n.ring, n.asset, n.data); ok {
 			return fmt.Errorf("a changed sealed note still opened")
 		}
 		return nil
@@ -659,8 +682,8 @@ func run(root string) error {
 	t := newTree()
 	var consts []string
 	// deposit makes a note for a holder and puts its leaf in the tree, as the pool does.
-	deposit := func(name, what string, to wallet, amount, ring, asset *big.Int) (note, error) {
-		n := newNote(to, amount, ring, asset)
+	depositCarrying := func(name, what string, to wallet, amount, ring, asset, data *big.Int) (note, error) {
+		n := newNote(to, amount, ring, asset).carrying(data)
 		n.index = t.add(n.leaf())
 		sealed := n.seal()
 		if err := read(n, sealed); err != nil {
@@ -668,8 +691,12 @@ func run(root string) error {
 		}
 		consts = append(consts, "/// "+what+"\n"+rustAmount(name+"_AMOUNT", amount)+
 			"/// Its owner: Poseidon(the holder's key, the note's blinding).\n"+rustBytes(name+"_OWNER", field(n.owner()))+
-			"/// The note, encrypted to its holder.\n"+rustBytes(name+"_NOTE", sealed))
+			"/// The note, encrypted to its holder.\n"+rustBytes(name+"_NOTE", sealed)+
+			"/// Its data for its ring.\n"+rustBytes(name+"_DATA", field(data)))
 		return n, nil
+	}
+	deposit := func(name, what string, to wallet, amount, ring, asset *big.Int) (note, error) {
+		return depositCarrying(name, what, to, amount, ring, asset, zero)
 	}
 
 	// built is one spend, proved against the tree as it was when it was built.
@@ -680,8 +707,9 @@ func run(root string) error {
 	// build proves one spend against the tree as it is now. The instruction names that root, and
 	// the pool takes it for as long as it is one of the last roots it has had. The payee gets
 	// paid, and whoever carries the spend gets c.fee. The first new note is of out1Amount for
-	// to1, and the second is of the rest for to2. With other, it joins two notes.
-	build := func(name string, in note, paid, out1Amount *big.Int, to1, to2 wallet, payee []byte, outRing *big.Int, other *note, c carried) (*built, error) {
+	// to1, and the second is of the rest for to2. With other, it joins two notes. outData is the
+	// two new notes' data for their ring.
+	build := func(name string, in note, paid, out1Amount *big.Int, to1, to2 wallet, payee []byte, outRing *big.Int, other *note, c carried, outData [2]*big.Int) (*built, error) {
 		treeRoot, path := t.rootAndPath(in.index)
 		spent := in.nullifier()
 		// With no second note, the circuit is given a note of nothing whose secret is another one.
@@ -689,8 +717,8 @@ func run(root string) error {
 		second := note{holder: wallet{secret: new(big.Int).Add(in.holder.secret, big.NewInt(1))}, amount: zero, blinding: zero, index: 0}
 		spent2, spent2Text := zero, ""
 		if other != nil {
-			if other.ring.Cmp(in.ring) != 0 || other.asset.Cmp(in.asset) != 0 {
-				return nil, fmt.Errorf("%s: the two notes are not of one asset and one ring", name)
+			if other.ring.Cmp(in.ring) != 0 || other.asset.Cmp(in.asset) != 0 || other.data.Cmp(in.data) != 0 {
+				return nil, fmt.Errorf("%s: the two notes are not of one asset, one ring and the same data", name)
 			}
 			used2, second = 1, *other
 			spent2 = other.nullifier()
@@ -698,10 +726,10 @@ func run(root string) error {
 				"/// The address of that nullifier's account.\n" + rustBytes(name+"_NULLIFIER2_ACCOUNT", nullifierAccount(programID, spent2))
 		}
 		_, path2 := t.rootAndPath(second.index)
-		out1 := newNote(to1, out1Amount, outRing, in.asset)
+		out1 := newNote(to1, out1Amount, outRing, in.asset).carrying(outData[0])
 		// What leaves the pool is what the payee gets and the fee. The circuit sees it as one amount.
 		leaves := new(big.Int).Add(paid, c.fee)
-		out2 := newNote(to2, new(big.Int).Sub(new(big.Int).Sub(new(big.Int).Add(in.amount, second.amount), leaves), out1Amount), outRing, in.asset)
+		out2 := newNote(to2, new(big.Int).Sub(new(big.Int).Sub(new(big.Int).Add(in.amount, second.amount), leaves), out1Amount), outRing, in.asset).carrying(outData[1])
 		sealed1, sealed2 := out1.seal(), out2.seal()
 		for _, made := range []struct {
 			n      note
@@ -715,7 +743,7 @@ func run(root string) error {
 		toHi := new(big.Int).SetBytes(payee[:16])
 		toLo := new(big.Int).SetBytes(payee[16:])
 		proof, err := pool.prove(name, &Transact{
-			PublicHash:  hash(treeRoot, spent, spent2, out1.leaf(), out2.leaf(), leaves, toHi, toLo, in.ring, outRing, in.asset, goesWith),
+			PublicHash:  hash(treeRoot, spent, spent2, out1.leaf(), out2.leaf(), leaves, toHi, toLo, hash(in.ring, outRing, in.data, outData[0], outData[1]), in.asset, goesWith),
 			Secret:      in.holder.secret,
 			Blinding:    in.blinding,
 			Amount:      in.amount,
@@ -733,6 +761,9 @@ func run(root string) error {
 			OutOwner2:   out2.owner(),
 			InRing:      in.ring,
 			OutRing:     outRing,
+			InData:      in.data,
+			OutData1:    outData[0],
+			OutData2:    outData[1],
 			Asset:       in.asset,
 			Root:        treeRoot,
 			RecipientHi: toHi,
@@ -753,7 +784,9 @@ func run(root string) error {
 				"/// The two new notes, each encrypted to its holder.\n" + rustBytes(name+"_NOTES", append(append([]byte{}, sealed1...), sealed2...)) +
 				"/// The fee of whoever carries it to the chain.\n" + rustAmount(name+"_FEE", c.fee) +
 				"/// The account that fee is paid to.\n" + rustBytes(name+"_RELAYER", c.relayer) +
-				fmt.Sprintf("/// The last slot it is good in.\npub const %s_EXPIRY: u64 = %d;\n", name, c.expiry),
+				fmt.Sprintf("/// The last slot it is good in.\npub const %s_EXPIRY: u64 = %d;\n", name, c.expiry) +
+				"/// The data of the notes it spends, of its first new note and of its second, for their rings.\n" +
+				rustBytes(name+"_DATA", append(append(field(in.data), field(outData[0])...), field(outData[1])...)),
 			out1: out1, out2: out2,
 		}, nil
 	}
@@ -767,6 +800,8 @@ func run(root string) error {
 	// still named, and the proof is bound to it.
 	relayer := address(0xd0)
 	free := carried{fee: zero, relayer: relayer, expiry: noExpiry}
+	// And most notes carry no data for a ring.
+	noData := [2]*big.Int{zero, zero}
 	withdrawn := lamports("3560000000")
 	sent := lamports("2000000000")
 	if _, err := deposit("OTHER", "Someone else's deposit, at leaf 0: 5 SOL.", other, lamports("5000000000"), zero, zero); err != nil {
@@ -782,7 +817,7 @@ func run(root string) error {
 	kept := new(big.Int).Sub(left, sent)
 	// The first spend, a withdrawal: 3.56 SOL of the 12.45 SOL note is paid out. The 8.89 SOL
 	// left goes to a new note of the holder's, and a note of nothing beside it.
-	first, err := build("FIRST", holderNote, withdrawn, left, holder, holder, recipient, zero, nil, free)
+	first, err := build("FIRST", holderNote, withdrawn, left, holder, holder, recipient, zero, nil, free, noData)
 	if err != nil {
 		return err
 	}
@@ -796,7 +831,7 @@ func run(root string) error {
 	rootAfterFirst := t.root()
 	// The second, a private transfer: nothing is paid out. 2 SOL of the 8.89 SOL note goes to a
 	// note for the friend's address, and 6.89 SOL stays with the holder.
-	second, err := build("SECOND", first.out1, zero, sent, friend, holder, recipient, zero, nil, free)
+	second, err := build("SECOND", first.out1, zero, sent, friend, holder, recipient, zero, nil, free, noData)
 	if err != nil {
 		return err
 	}
@@ -806,7 +841,7 @@ func run(root string) error {
 	// transaction with. Someone else carries the spend to the chain for a fee of 0.005 SOL out
 	// of the note, and has until slot 3,000 to do it.
 	relayed := carried{fee: lamports("5000000"), relayer: relayer, expiry: 3000}
-	third, err := build("THIRD", second.out1, new(big.Int).Sub(sent, relayed.fee), zero, friend, friend, friendAddress, zero, nil, relayed)
+	third, err := build("THIRD", second.out1, new(big.Int).Sub(sent, relayed.fee), zero, friend, friend, friendAddress, zero, nil, relayed, noData)
 	if err != nil {
 		return err
 	}
@@ -828,7 +863,7 @@ func run(root string) error {
 		return err
 	}
 	rootAfterLocked := t.root()
-	fourth, err := build("FOURTH", lockedNote, lockedNote.amount, zero, locked, locked, recipient, zero, nil, free)
+	fourth, err := build("FOURTH", lockedNote, lockedNote.amount, zero, locked, locked, recipient, zero, nil, free, noData)
 	if err != nil {
 		return err
 	}
@@ -850,13 +885,13 @@ func run(root string) error {
 	tokenRelayed := carried{fee: lamports("250000"), relayer: address(0xe0), expiry: noExpiry}
 	tokenLeft := new(big.Int).Sub(new(big.Int).Sub(tokenNote.amount, tokenPaid), tokenRelayed.fee)
 	rootAfterTokenDeposit := t.root()
-	fifth, err := build("FIFTH", tokenNote, tokenPaid, tokenLeft, tokenHolder, tokenHolder, tokenRecipient, zero, nil, tokenRelayed)
+	fifth, err := build("FIFTH", tokenNote, tokenPaid, tokenLeft, tokenHolder, tokenHolder, tokenRecipient, zero, nil, tokenRelayed, noData)
 	if err != nil {
 		return err
 	}
 	land(fifth)
 	rootAfterFifth := t.root()
-	sixth, err := build("SIXTH", fifth.out1, zero, lamports("50250000"), tokenHolder, tokenHolder, tokenRecipient, zero, nil, free)
+	sixth, err := build("SIXTH", fifth.out1, zero, lamports("50250000"), tokenHolder, tokenHolder, tokenRecipient, zero, nil, free, noData)
 	if err != nil {
 		return err
 	}
@@ -872,7 +907,7 @@ func run(root string) error {
 		return err
 	}
 	rootAfterToken22Deposit := t.root()
-	seventh, err := build("SEVENTH", token22Note, token22Note.amount, zero, token22Holder, token22Holder, token22Recipient, zero, nil, free)
+	seventh, err := build("SEVENTH", token22Note, token22Note.amount, zero, token22Holder, token22Holder, token22Recipient, zero, nil, free, noData)
 	if err != nil {
 		return err
 	}
@@ -888,19 +923,63 @@ func run(root string) error {
 	}
 	rootAfterJoinDeposit := t.root()
 	joined := new(big.Int).Add(kept, joinNote.amount)
-	eighth, err := build("EIGHTH", second.out2, joined, zero, holder, holder, recipient, zero, &joinNote, free)
+	eighth, err := build("EIGHTH", second.out2, joined, zero, holder, holder, recipient, zero, &joinNote, free, noData)
 	if err != nil {
 		return err
 	}
 	land(eighth)
 	rootAfterEighth := t.root()
 	// The two token notes of the sixth spend, 50.25 and 100, joined and paid out together.
-	ninth, err := build("NINTH", sixth.out1, tokenLeft, zero, tokenHolder, tokenHolder, tokenRecipient, zero, &sixth.out2, free)
+	ninth, err := build("NINTH", sixth.out1, tokenLeft, zero, tokenHolder, tokenHolder, tokenRecipient, zero, &sixth.out2, free, noData)
 	if err != nil {
 		return err
 	}
 	land(ninth)
 	rootAfterNinth := t.root()
+
+	// An allow-list ring. Examples.AllowlistRing keeps a list of members. A member is a wallet,
+	// and a note of the ring names one as its data: the hash of the wallet's address. The ring
+	// moves a note only when the member it names signs and is on the list, and lets the new
+	// notes of a spend stay in the ring only if they name members too. Members sign, so their
+	// addresses have keys: test keys, made from seeds written here and in the runner.
+	allowID := address(0x10)
+	allowConfig := address(0x30)
+	allowAuthority, allowBump := findProgramAddress(allowID, []byte("ring"), allowConfig)
+	allowRing := ringOf(allowAuthority)
+	memberAddress := func(seed byte) []byte {
+		return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	}
+	aliceAddress, bobAddress, carolAddress := memberAddress(0xa1), memberAddress(0xb0), memberAddress(0xc0)
+	alice, bob, carol := newHolder("alice"), newHolder("bob"), newHolder("carol")
+	everyone = append(everyone, alice, bob, carol)
+	// Someone deposits 6 SOL into the ring for Alice. Alice pays Bob 2.5 SOL inside the ring:
+	// who pays whom is in the open, and how much is not. Bob takes his 2.5 SOL out of the ring.
+	memberNote, err := depositCarrying("MEMBER", "A deposit of 6 SOL into the allow-list ring, for its member Alice.", alice, lamports("6000000000"), allowRing, zero, addressHash(aliceAddress))
+	if err != nil {
+		return err
+	}
+	rootAfterMemberDeposit := t.root()
+	memberPaid := lamports("2500000000")
+	tenth, err := build("TENTH", memberNote, zero, memberPaid, bob, alice, recipient, allowRing, nil, free,
+		[2]*big.Int{addressHash(bobAddress), addressHash(aliceAddress)})
+	if err != nil {
+		return err
+	}
+	land(tenth)
+	rootAfterTenth := t.root()
+	eleventh, err := build("ELEVENTH", tenth.out1, memberPaid, zero, bob, bob, recipient, zero, nil, free, noData)
+	if err != nil {
+		return err
+	}
+	// Carol is not on the list. Alice's proof that pays her 1 SOL inside the ring is a good
+	// proof, and the ring refuses it. It never lands.
+	twelfth, err := build("TWELFTH", tenth.out2, zero, lamports("1000000000"), carol, alice, recipient, allowRing, nil, free,
+		[2]*big.Int{addressHash(carolAddress), addressHash(aliceAddress)})
+	if err != nil {
+		return err
+	}
+	land(eleventh)
+	rootAfterEleventh := t.root()
 
 	var emptyHashes []byte
 	for level := 0; level < depth; level++ {
@@ -919,7 +998,7 @@ func run(root string) error {
 		return err
 	}
 	if err := write(root, []string{"svm-runner", "src", "shielded_pool_fixture.rs"},
-		rustFile("Deposits and nine spends for `Examples.ShieldedPool`, with the key in Examples/ShieldedPoolKey.lean",
+		rustFile("Deposits and twelve spends for `Examples.ShieldedPool`, with the key in Examples/ShieldedPoolKey.lean",
 			"// The deposits. Each is a note for a holder's address, sent to them encrypted.\n"+strings.Join(consts, "")+
 				"\n/// The first spend pays out 3.56 SOL of the holder's 12.45 SOL.\n"+rustAmount("WITHDRAWN", withdrawn)+
 				"/// What is left in the holder's new note: 8.89 SOL.\n"+rustAmount("LEFT", left)+
@@ -950,6 +1029,23 @@ func run(root string) error {
 				"/// What the eighth spend pays out: the 6.89 SOL the holder kept and the 3.11 SOL, 10 SOL.\n"+rustAmount("JOINED", joined)+
 				eighth.text+
 				"\n// The ninth spend joins the two token notes of the sixth and pays out TOKEN_LEFT.\n"+ninth.text+
+				"\n// The allow-list ring. Its members sign, so their addresses have test keys: each is the key\n"+
+				"// of a seed of 32 equal bytes, 0xa1 for Alice, 0xb0 for Bob and 0xc0 for Carol.\n"+
+				"/// Examples.AllowlistRing's address.\n"+rustBytes("ALLOW_PROGRAM_ID", allowID)+
+				"/// The ring's config account.\n"+rustBytes("ALLOW_CONFIG", allowConfig)+
+				"/// The ring's authority: the program address of the seeds \"ring\" and the config's address.\n"+rustBytes("ALLOW_AUTHORITY", allowAuthority)+
+				fmt.Sprintf("/// The last seed of the authority's address.\npub const ALLOW_BUMP: u8 = %d;\n", allowBump)+
+				"/// The ring as a leaf carries it.\n"+rustBytes("ALLOW_RING", field(allowRing))+
+				"/// Alice's address. She is a member.\n"+rustBytes("ALICE_ADDRESS", aliceAddress)+
+				"/// Bob's address. He is a member.\n"+rustBytes("BOB_ADDRESS", bobAddress)+
+				"/// Carol's address. She is not.\n"+rustBytes("CAROL_ADDRESS", carolAddress)+
+				"/// What Alice pays Bob inside the ring: 2.5 SOL.\n"+rustAmount("MEMBER_PAID", memberPaid)+
+				"\n// The tenth spend: Alice pays Bob inside the ring, nothing paid out.\n"+tenth.text+
+				"\n// The eleventh spend: Bob takes his 2.5 SOL out of the ring to RECIPIENT.\n"+eleventh.text+
+				"\n// The twelfth spend, which the ring refuses: Alice pays Carol inside the ring.\n"+twelfth.text+
+				"/// The root after the deposit into the allow-list ring.\n"+rustBytes("ROOT_AFTER_MEMBER_DEPOSIT", field(rootAfterMemberDeposit))+
+				"/// The root after the tenth spend.\n"+rustBytes("ROOT_AFTER_TENTH", field(rootAfterTenth))+
+				"/// The root after the eleventh spend.\n"+rustBytes("ROOT_AFTER_ELEVENTH", field(rootAfterEleventh))+
 				"\n/// The root of the empty tree.\n"+rustBytes("EMPTY_ROOT", field(t.zeros[depth]))+
 				"/// The root after the first deposit.\n"+rustBytes("ROOT_AFTER_ONE", field(rootAfterOne))+
 				"/// The root after both deposits, which the first proof is for.\n"+rustBytes("ROOT_AFTER_TWO", field(rootAfterTwo))+
