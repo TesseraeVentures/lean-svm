@@ -4,12 +4,14 @@ set -euo pipefail
 echo "=== 1. Build Lean 4 SDK, compiler, and kernel-check all formal proofs ==="
 lake build
 
-echo "=== 2. Compile all 8 Lean 4 programs directly to Solana sBPF ELF64 (.so) ==="
+echo "=== 2. Compile all 10 Lean 4 programs directly to Solana sBPF ELF64 (.so) ==="
 mkdir -p build
 lake exe lean-svm build Examples.Noop         Examples.Noop.entrypoint         -o build/noop.so
 lake exe lean-svm build Examples.Counter      Examples.Counter.entrypoint      -o build/counter.so
 lake exe lean-svm build Examples.Vault        Examples.Vault.entrypoint        -o build/vault.so
 lake exe lean-svm build Examples.HashCheck    Examples.HashCheck.entrypoint    -o build/hashcheck.so
+lake exe lean-svm build Examples.PrivateSpend Examples.PrivateSpend.entrypoint -o build/private_spend.so
+lake exe lean-svm build Examples.ShieldedPool Examples.ShieldedPool.entrypoint -o build/shielded_pool.so
 lake exe lean-svm build Examples.Amm          Examples.Amm.entrypoint          -o build/amm.so
 lake exe lean-svm build Examples.Lending      Examples.Lending.entrypoint      -o build/lending.so
 lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -o build/dutch_auction.so

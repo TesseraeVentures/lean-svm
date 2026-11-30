@@ -12,6 +12,9 @@ use {
     std::path::PathBuf,
 };
 
+mod private_spend_fixture;
+mod shielded_pool_fixture;
+
 const SPL_TOKEN_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const SPL_TOKEN_2022_ID: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
@@ -315,6 +318,256 @@ fn test_hashcheck() {
 }
 
 /// Test Multi-SPL Token (Token A) + SPL Token-2022 (Token B) Constant-Product AMM!
+/// `Examples.PrivateSpend`: Poseidon(commitment, nullifier) by `sol_poseidon`, the proof's points by
+/// `sol_alt_bn128_compression`, and the Groth16 pairing check by `sol_alt_bn128_group_op`, against
+/// the verifying key the program keeps in `.rodata`. The proof is one of the circuit in
+/// `scripts/zk-fixtures`: the sender knows the secret behind the commitment, and the
+/// nullifier is that secret's.
+fn test_private_spend() {
+    use private_spend_fixture::{COMMITMENT, NULLIFIER, PROOF_A, PROOF_B, PROOF_C};
+
+    let so = load_so("private_spend.so");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+
+    let data = |a: &[u8; 32], b: &[u8; 64], c: &[u8; 32], commitment: &[u8; 32], nullifier: &[u8; 32]| {
+        [&a[..], &b[..], &c[..], &commitment[..], &nullifier[..]].concat()
+    };
+    let mut send = |data: Vec<u8>| {
+        svm.expire_blockhash();
+        send_ix(&mut svm, &payer, &[], Instruction { program_id, accounts: vec![], data })
+    };
+    // A refused instruction, by the program's own custom error.
+    let refused_with = |result: litesvm::types::TransactionResult, code: u32, what: &str| {
+        let failed = result.err().unwrap_or_else(|| panic!("PrivateSpend accepted {what}"));
+        assert!(
+            format!("{:?}", failed.err).contains(&format!("Custom({code})")),
+            "PrivateSpend refused {what} with {:?}, expected custom error {code}", failed.err
+        );
+    };
+
+    // 1. The proof is accepted for the commitment and the nullifier it was made for.
+    let meta = send(data(&PROOF_A, &PROOF_B, &PROOF_C, &COMMITMENT, &NULLIFIER))
+        .expect("PrivateSpend refused a valid proof");
+
+    // 2. Another nullifier for the same commitment: the pairing does not hold (error 7).
+    let mut other_nullifier = NULLIFIER;
+    other_nullifier[31] ^= 1;
+    refused_with(send(data(&PROOF_A, &PROOF_B, &PROOF_C, &COMMITMENT, &other_nullifier)), 7, "another nullifier");
+
+    // 3. Another commitment for the same nullifier (error 7).
+    let mut other_commitment = COMMITMENT;
+    other_commitment[31] ^= 1;
+    refused_with(send(data(&PROOF_A, &PROOF_B, &PROOF_C, &other_commitment, &NULLIFIER)), 7, "another commitment");
+
+    // 4. A changed proof point that is still on the curve: A's sign turned over, and C in A's place (error 7).
+    let mut a_negated = PROOF_A;
+    a_negated[0] ^= 0x80;
+    refused_with(send(data(&a_negated, &PROOF_B, &PROOF_C, &COMMITMENT, &NULLIFIER)), 7, "the point -A for A");
+    refused_with(send(data(&PROOF_C, &PROOF_B, &PROOF_C, &COMMITMENT, &NULLIFIER)), 7, "C in A's place");
+
+    // 5. Bytes that are no point of the curve are refused by the decompression itself (error 2).
+    refused_with(send(data(&[0xff; 32], &PROOF_B, &PROOF_C, &COMMITMENT, &NULLIFIER)), 2, "bytes that are no G1 point");
+
+    // 6. A value that is not below the field's modulus is refused by `sol_poseidon` (error 1).
+    let fr_modulus: [u8; 32] = [
+        0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+        0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+    ];
+    refused_with(send(data(&PROOF_A, &PROOF_B, &PROOF_C, &fr_modulus, &NULLIFIER)), 1, "the modulus as a commitment");
+
+    // 7. Instruction data of the wrong length.
+    let mut short = data(&PROOF_A, &PROOF_B, &PROOF_C, &COMMITMENT, &NULLIFIER);
+    short.pop();
+    assert!(send(short).is_err(), "PrivateSpend accepted instruction data one byte short");
+
+    println!(
+        "[PASS] PrivateSpend | .so = {:>6} B | CUs = {:>5} (poseidon + 3x decompress + G1 mul/add + 4-pair Groth16 pairing)",
+        so.len(), meta.compute_units_consumed
+    );
+}
+
+/// `Examples.ShieldedPool`: someone deposits 5 SOL and the holder deposits 12.45 SOL. The holder
+/// withdraws 3.56 SOL to an address that never touched the pool, sends a friend 2 SOL of the 8.89
+/// SOL left without a lamport leaving the pool, and the friend withdraws it. No proof names a
+/// deposit. Someone else's deposit lands between the first proof being built and being used, and
+/// the proof is still good. The roots the program computes are compared with the ones
+/// `scripts/zk-fixtures` computed off chain. Each nullifier has an account of its own, and a note
+/// is spent once.
+fn test_shielded_pool() {
+    use shielded_pool_fixture::*;
+    const POOL_LEN: usize = 1728;
+    const NULLIFIER_RENT: u64 = 890_880;
+    const NEVER_A_ROOT: [u8; 32] = [0x11; 32];
+
+    let so = load_so("shielded_pool.so");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    // The nullifiers' accounts are program addresses, so the program's own address is fixed.
+    let program_id = Address::new_from_array(PROGRAM_ID);
+    let pool = Address::new_unique();
+    let recipient = Address::new_from_array(RECIPIENT);
+    let friend = Address::new_from_array(FRIEND);
+    let stranger = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+    svm.set_account(pool, Account {
+        lamports: 20_000_000, data: vec![0u8; POOL_LEN], owner: program_id, ..Default::default()
+    }).unwrap();
+    for address in [recipient, friend, stranger] {
+        svm.set_account(address, Account {
+            lamports: 1_000_000, data: vec![], owner: SYSTEM_PROGRAM_ID, ..Default::default()
+        }).unwrap();
+    }
+
+    let root = |svm: &LiteSVM| svm.get_account(&pool).unwrap().data[16..48].to_vec();
+    let leaves = |svm: &LiteSVM| u64::from_le_bytes(svm.get_account(&pool).unwrap().data[8..16].try_into().unwrap());
+    let lamports = |svm: &LiteSVM, address: &Address| svm.get_account(address).unwrap().lamports;
+    // A nullifier's account is spent once this program owns it.
+    let spent = |svm: &LiteSVM, account: &Address| svm.get_account(account).map(|a| a.owner == program_id).unwrap_or(false);
+    let init = || Instruction { program_id, accounts: vec![AccountMeta::new(pool, false)], data: vec![0u8] };
+    let deposit = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32]| Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(depositor, signs),
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: [&[1u8][..], &amount.to_le_bytes()[..], &holder_key[..]].concat(),
+    };
+    // A spend: the proof's three points, the nullifier, the two new leaves, the root the proof was built
+    // against, and the address of the nullifier's account.
+    type Spend<'a> = (&'a [u8; 32], &'a [u8; 64], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], Address);
+    let spend = |to: Address, s: Spend, amount: u64| Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(pool, false),
+            AccountMeta::new(to, false),
+            AccountMeta::new(s.7, false),
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..]].concat(),
+    };
+    let first_account = Address::new_from_array(FIRST_NULLIFIER_ACCOUNT);
+    let second_account = Address::new_from_array(SECOND_NULLIFIER_ACCOUNT);
+    let third_account = Address::new_from_array(THIRD_NULLIFIER_ACCOUNT);
+    let first: Spend = (&FIRST_A, &FIRST_B, &FIRST_C, &FIRST_NULLIFIER, &FIRST_OUT1, &FIRST_OUT2, &FIRST_ROOT, first_account);
+    let second: Spend = (&SECOND_A, &SECOND_B, &SECOND_C, &SECOND_NULLIFIER, &SECOND_OUT1, &SECOND_OUT2, &SECOND_ROOT, second_account);
+    let third: Spend = (&THIRD_A, &THIRD_B, &THIRD_C, &THIRD_NULLIFIER, &THIRD_OUT1, &THIRD_OUT2, &THIRD_ROOT, third_account);
+    let send = |svm: &mut LiteSVM, ix: Instruction| {
+        svm.expire_blockhash();
+        send_ix(svm, &payer, &[], ix)
+    };
+    let refused_with = |result: litesvm::types::TransactionResult, code: u32, what: &str| {
+        let failed = result.err().unwrap_or_else(|| panic!("ShieldedPool accepted {what}"));
+        assert!(
+            format!("{:?}", failed.err).contains(&format!("Custom({code})")),
+            "ShieldedPool refused {what} with {:?}, expected custom error {code}", failed.err
+        );
+    };
+
+    // 1. Init: the empty tree's root, once.
+    assert!(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY)).is_err(), "deposit before init");
+    let c_init = send(&mut svm, init()).expect("init failed").compute_units_consumed;
+    assert_eq!(root(&svm), EMPTY_ROOT, "the empty tree's root");
+    assert!(send(&mut svm, init()).is_err(), "a second init");
+
+    // 2. Two deposits of different amounts: 5 SOL, then 12.45 SOL. Each root is the one computed off chain,
+    //    so each leaf is Poseidon(the amount the program took, the holder's key).
+    let pool_before = lamports(&svm, &pool);
+    send(&mut svm, deposit(payer.pubkey(), true, OTHER_AMOUNT, &OTHER_KEY)).expect("first deposit failed");
+    assert_eq!(root(&svm), ROOT_AFTER_ONE, "the root after one deposit");
+    let c_deposit = send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY)).expect("second deposit failed").compute_units_consumed;
+    assert_eq!(root(&svm), ROOT_AFTER_TWO, "the root after two deposits");
+    assert_eq!(leaves(&svm), 2);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED);
+
+    // 3. Deposits that are refused and change nothing: unsigned, of nothing, and for a key that is no field element.
+    assert!(send(&mut svm, deposit(stranger, false, DEPOSITED, &HOLDER_KEY)).is_err(), "an unsigned deposit");
+    refused_with(send(&mut svm, deposit(payer.pubkey(), true, 0, &HOLDER_KEY)), 11, "a deposit of nothing");
+    refused_with(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &[0xff; 32])), 1, "a key that is no field element");
+    assert_eq!(root(&svm), ROOT_AFTER_TWO);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED);
+
+    // 4. A proof pays its amount, to its recipient, with its two new notes and its nullifier, and nothing else
+    //    (error 7: not proved). One lamport more than was proved is refused like any other amount.
+    refused_with(send(&mut svm, spend(recipient, first, WITHDRAWN + 1)), 7, "one lamport more than the proof allows");
+    refused_with(send(&mut svm, spend(recipient, first, DEPOSITED)), 7, "the whole note on a proof for part of it");
+    refused_with(send(&mut svm, spend(recipient, first, 0)), 7, "nothing paid on a proof for a payment");
+    refused_with(send(&mut svm, spend(stranger, first, WITHDRAWN)), 7, "a payment to another address");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, &SECOND_OUT1, first.5, first.6, first.7), WITHDRAWN)), 7, "another first note");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.5, first.4, first.6, first.7), WITHDRAWN)), 7, "the two new notes the other way round");
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, &SECOND_NULLIFIER, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another nullifier");
+    refused_with(send(&mut svm, spend(recipient, (second.0, second.1, second.2, first.3, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another proof");
+    // A root the pool never had, or has not reached yet, is refused before the proof is looked at (error 12).
+    refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, &NEVER_A_ROOT, first.7), WITHDRAWN)), 12, "a root the pool never had");
+    refused_with(send(&mut svm, spend(recipient, second, 0)), 12, "a root the pool has not reached");
+    // The right proof with an account that is not its nullifier's: the runtime refuses the signed call.
+    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, second_account), WITHDRAWN)).is_err(), "another nullifier's account");
+    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger), WITHDRAWN)).is_err(), "an account that is no nullifier's");
+    assert!(!spent(&svm, &first_account), "a refused spend marks no nullifier");
+    assert_eq!(root(&svm), ROOT_AFTER_TWO, "a refused spend adds no leaf");
+
+    // 4b. Someone else's deposit lands first, and the root moves on. The first proof was built against the
+    //     root before it, which the pool still remembers.
+    assert_eq!(FIRST_ROOT, ROOT_AFTER_TWO);
+    send(&mut svm, deposit(payer.pubkey(), true, LATE_AMOUNT, &LATE_KEY)).expect("the late deposit failed");
+    assert_eq!(root(&svm), ROOT_AFTER_LATE, "the root after the late deposit");
+    assert_ne!(root(&svm), FIRST_ROOT, "the root moved on after the first proof was built");
+
+    // 5. The withdrawal: 3.56 SOL of the 12.45 SOL note to the recipient. The nullifier's account becomes the
+    //    program's, and the 8.89 SOL left joins the tree as a new note of the holder's.
+    let recipient_before = lamports(&svm, &recipient);
+    let c_withdraw = send(&mut svm, spend(recipient, first, WITHDRAWN)).expect("withdrawal failed").compute_units_consumed;
+    assert_eq!(WITHDRAWN + LEFT, DEPOSITED);
+    assert_eq!(lamports(&svm, &recipient), recipient_before + WITHDRAWN);
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED + LATE_AMOUNT - WITHDRAWN);
+    assert!(spent(&svm, &first_account), "the nullifier's account is the program's");
+    assert_eq!(lamports(&svm, &first_account), NULLIFIER_RENT);
+    assert_eq!(leaves(&svm), 5);
+    assert_eq!(root(&svm), ROOT_AFTER_FIRST, "the root with the two new notes");
+
+    // 6. The same spend again: the note is spent (error 8), and nothing moves. With any other account in the
+    //    nullifier's place, the runtime refuses the signed call, so the note has no second account to spend from.
+    refused_with(send(&mut svm, spend(recipient, first, WITHDRAWN)), 8, "a second spend of the same note");
+    assert!(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, first.6, stranger), WITHDRAWN)).is_err(), "the spent note through another account");
+    assert_eq!(lamports(&svm, &recipient), recipient_before + WITHDRAWN);
+    assert_eq!(root(&svm), ROOT_AFTER_FIRST);
+
+    // 7. The private transfer: the holder sends 2 SOL of the 8.89 SOL note to a note for the friend's key and
+    //    keeps 6.89 SOL. Nothing is paid out, so no balance moves, and the instruction carries no amount but zero.
+    assert_eq!(SENT + KEPT, LEFT);
+    let pool_mid = lamports(&svm, &pool);
+    let c_transfer = send(&mut svm, spend(recipient, second, 0)).expect("private transfer failed").compute_units_consumed;
+    assert_eq!(lamports(&svm, &pool), pool_mid, "a private transfer moves nothing out of the pool");
+    assert_eq!(lamports(&svm, &recipient), recipient_before + WITHDRAWN);
+    assert!(spent(&svm, &second_account));
+    assert_eq!(leaves(&svm), 7);
+    assert_eq!(root(&svm), ROOT_AFTER_SECOND);
+
+    // 8. The friend's note is theirs to spend: they withdraw the 2 SOL to their own address. One lamport more
+    //    than the note holds is refused.
+    refused_with(send(&mut svm, spend(friend, third, SENT + 1)), 7, "more than the friend was sent");
+    let friend_before = lamports(&svm, &friend);
+    send(&mut svm, spend(friend, third, SENT)).expect("the friend's withdrawal failed");
+    assert_eq!(lamports(&svm, &friend), friend_before + SENT);
+    assert_eq!(lamports(&svm, &pool), pool_mid - SENT);
+    assert!(spent(&svm, &third_account));
+    assert_eq!(root(&svm), ROOT_AFTER_THIRD);
+    refused_with(send(&mut svm, spend(friend, third, SENT)), 8, "the friend's note a second time");
+    // What is left in the pool is the two other deposits, 5 SOL and 1 SOL, and the 6.89 SOL the holder kept.
+    assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + LATE_AMOUNT + KEPT);
+
+    println!(
+        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={} (any amount, private transfers, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
+        so.len(), c_init, c_deposit, c_withdraw, c_transfer
+    );
+}
+
 fn test_amm() {
     let so = load_so("amm.so");
     let mut svm = LiteSVM::new();
@@ -1271,6 +1524,8 @@ fn main() {
     test_counter();
     test_vault();
     test_hashcheck();
+    test_private_spend();
+    test_shielded_pool();
     test_amm();
     test_lending();
     test_dutch_auction();
@@ -1278,6 +1533,6 @@ fn main() {
     test_security_regressions();
     test_compiler_optimizations();
     bench_vs_rust();
-    println!("  ALL 8 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");
+    println!("  ALL 10 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");
     println!("==================================================================================");
 }

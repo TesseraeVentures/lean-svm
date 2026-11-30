@@ -1,0 +1,34 @@
+/-
+  Examples.ShieldedPoolKey
+  The Groth16 verifying key of Examples.ShieldedPool and its tree's empty hashes, written by scripts/zk-fixtures.
+  Do not edit by hand: run the command.
+
+  FOR THIS EXAMPLE ONLY. The key comes from a setup run once on one machine, so whoever
+  ran it could forge proofs it accepts.
+-/
+import LeanSVM
+
+open LeanSVM
+
+namespace Examples.ShieldedPoolKey
+
+/-- The key, copied from read-only data into the buffers the curve calls read: gamma, delta,
+    and alpha with beta into the pairing buffer, IC[1] into the multiplication's input and
+    IC[0] into the addition's. -/
+@[noinline] def write (pairing mulIn addIn : Ptr) : SolanaM Unit := do
+  constBytes (pairing + 256) "1442298b95d783b33e93f37b615e241d0915496d90cdceea87a01e1260a7793823573d07ddd4cac4634815fc84c0e54160a306a08c37bf8642c8128f767ea3fb10762f23adaf1048eb556f24aa28d9bbc9c80787f4435220eea78c5affc67cac2e9bbbaa76257c86b9c97e6f5da0951b24b4de966442ea34092587ed515432bc"
+  constBytes (pairing + 448) "1d31abad397828afa882d94edd41a8015843bb2b8cc932088bbb36e65a92c4851c5b1026e9be18592cbb64d141fd660c707df5b49d4a2240b1c981e1fb34366f233bd77d97dc188f5ad979738cd4702f1f064a350a4b6cc74ef310b9a2a35f062c909ec521b6e180315361f6e37e7e0aef56300ee4ad37e7a937ed503bd8e457"
+  constBytes (pairing + 576) "28b9f8f41656df036161e8613475aa1702351865e58da6cf33d163ae6bf9784d07c2087374535ee9fcdcc1211e72938b54c8726099aa4df96b9e4e3f4881faf40b3944b47aadfa3ba23ed5ebac8120f06ff29a6310dcae0ad91a2cd3611f00e624552e861332c332ba6e8dc4df3682706a7434003812aabc46a2088c534ad292102ebb09a81fd3bbe5f966ed0a391030549d765bcefe3edbeb6b4fd9f8800591039c717bb84f2a16c965b09701258d005f59c4cc1caa360695a82fa6ccd21fed"
+  constBytes mulIn "1a675d9bb9e1c53cfa0ee3a74995bb803f7857297bd0932031e1bc6ff3e762e92e253fa065c8324b55dafd4fbb8be274280f21daa0560d370c62484878b2806f"
+  constBytes (addIn + 64) "2912ebf85c1a07f46dc96041174f091f33a79f3bb4df07ccad937082a26f17d90953588fb696513e721c6582f353a0faecfece8b7c77d7865540d46511a74647"
+
+/-- The hashes of the empty subtrees of each height from 0 to 19, 32 bytes each: what a node's
+    missing right-hand child is. -/
+@[noinline] def writeEmptyHashes (dst : Ptr) : SolanaM Unit := do
+  constBytes dst "00000000000000000000000000000000000000000000000000000000000000002098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b648641069673dcdb12263df301a6ff584a7ec261a44cb9dc68df067a4774460b1f1e118f43331537ee2af2e3d758d50f72106467c6eea50371dd528d57eb2b856d23807f9d837cb17b0d36320ffe93ba52345f1b728571a568265caac97559dbc952a2b94cf5e8746b3f5c9631f4c5df32907a699c58c94b2ad4d7b5cec1639183f552dee93c5a666459646ea7d22cca9e1bcfed71e6951b953611d11dda32ea09d78078295e5a22b84e982cf601eb639597b8b0515a88cb5ac7fa8a4aabe3c87349d2fa5e5f18f6027a6501bec864564472a616b2e274a41211a444cbe3a99f3cc610e884376d0d8fd21ecb780389e941f66e45e7acce3e228ab3e2156a614fcd7471b7201da72494f1e28717ad1a52eb469f95892f957713533de6175e5da190af21f8d8822725e36385200c0b201249819a6e6e1e4650808b5bebc6bface7d76362c5d82f66c914bafb9701589ba8cfcfb6162b0a12acf88a8d0879a0471b5f85a14c54148a0940bb820957f5adf3fa1134ef5c4aaa113f4646458f270e0bfbfd0190d33b12f986f961e10c0ee44d8b9af11be25588cad89d416118e4bf4ebe80c22f98aa9ce704152ac17354914ad73ed1167ae6596af510aa5b3649325e06c922a7c7c9b6ce5880b9f6f228d72bf6a575a526f29c66ecceef8b753d38bba73232e8186e558698ec1c67af9c14d463ffc470043c9c2988b954d75dd643f36b9920f57c5571e9a4eab49e2c8cf050dae948aef6ead647392273546249d1c1ff10f1830ee67b5fb554ad5f63d4388800e1cfe78e310697d46e43c9ce36134f72cca"
+
+/-- The root of the tree with no note in it. -/
+@[noinline] def writeEmptyRoot (dst : Ptr) : SolanaM Unit := do
+  constBytes dst "2134e76ac5d21aab186c2be1dd8f84ee880a1e46eaf712f9d371b6df22191f3e"
+
+end Examples.ShieldedPoolKey

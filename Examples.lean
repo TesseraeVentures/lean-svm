@@ -7,3 +7,5 @@ import Examples.Lending
 import Examples.DutchAuction
 import Examples.BondingCurve
 import Examples.CompilerRegression
+import Examples.PrivateSpend
+import Examples.ShieldedPool

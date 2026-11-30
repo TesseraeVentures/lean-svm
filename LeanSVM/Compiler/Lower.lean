@@ -55,7 +55,7 @@ inductive Val where
   | erased
   | reg (v : VReg)
   | natLit (n : Nat)
-  | strLit (roOff : UInt32) (byteLen : UInt64)
+  | strLit (text : String)
   | structVal (fields : Array Val)
   | ctorVal (tag : Nat) (fields : Array Val)
   /-- Dynamically-tagged unboxed constructor (e.g., `SvmStep` / `Option` / `Except` across a branch merge).
@@ -143,6 +143,12 @@ private def internString (s : String) : LowerM (UInt32 × UInt64) := do
   let (pool', off, len) := st.rodata.internString s
   set { st with rodata := pool' }
   return (off, len)
+
+private def internBytes (data : ByteArray) : LowerM UInt32 := do
+  let st ← get
+  let (pool', off) := st.rodata.internBytes data
+  set { st with rodata := pool' }
+  return off
 
 /-- Allocate `size` bytes (8-byte aligned) on the sBPF stack frame (`r10 - total`), 0 heap! -/
 private def allocStack (size : Nat) : LowerM VReg := do
@@ -644,11 +650,12 @@ def stripRedArg (n : Name) : Name × Bool :=
 def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.rawLoadU8 | ``LeanSVM.rawLoadU16 | ``LeanSVM.rawLoadU32 | ``LeanSVM.rawLoadU64
   | ``LeanSVM.rawStackAlloc | ``LeanSVM.sysLog | ``LeanSVM.sysGetClock => some 1
-  | ``LeanSVM.rawStoreU8 | ``LeanSVM.rawStoreU16 | ``LeanSVM.rawStoreU32 | ``LeanSVM.rawStoreU64 => some 2
+  | ``LeanSVM.rawStoreU8 | ``LeanSVM.rawStoreU16 | ``LeanSVM.rawStoreU32 | ``LeanSVM.rawStoreU64
+  | ``LeanSVM.sysConstBytes => some 2
   | ``LeanSVM.sysLogComputeUnits => some 0
   | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 => some 3
-  | ``LeanSVM.sysMemcmp => some 4
-  | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC => some 5
+  | ``LeanSVM.sysMemcmp | ``LeanSVM.sysAltBn128GroupOp | ``LeanSVM.sysAltBn128Compression => some 4
+  | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC | ``LeanSVM.sysPoseidon => some 5
   | _ => none
 
 /-- Lower a `LetValue.const` call if it is a recognized Lean primitive or LeanSVM hardware intrinsic.
@@ -773,7 +780,8 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
   -- === Solana Syscall Intrinsics ===
   | ``LeanSVM.sysLog =>
     match vals.getD 0 .erased with
-    | .strLit off len =>
+    | .strLit text =>
+      let (off, len) ← internString text
       let rPtr ← freshVReg; emit (.constRodata rPtr off)
       let rLen ← emitConst len
       emit (.syscall none "sol_log_" #[rPtr, rLen])
@@ -820,6 +828,45 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
     let r0 ← valToReg (vals.getD 0 .erased)
     let res ← freshVReg
     emit (.syscall (some res) "sol_get_clock_sysvar" #[r0])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysConstBytes =>
+    match vals.getD 1 .erased with
+    | .strLit hex =>
+      match LeanSVM.decodeHex? hex with
+      | some bytes =>
+        if !bytes.isEmpty then
+          let dst ← valToReg (vals.getD 0 .erased)
+          let off ← internBytes (ByteArray.mk bytes.toArray)
+          let rSrc ← freshVReg; emit (.constRodata rSrc off)
+          let rLen ← emitConst bytes.length.toUInt64
+          emit (.syscall none "sol_memcpy_" #[dst, rSrc, rLen])
+        return some (.ctorVal 0 #[.erased, .erased])
+      | none => throw s!"LeanSVM.constBytes requires hex digits, two a byte (got a literal of {hex.length} characters)"
+    | _ => throw "LeanSVM.constBytes requires a compile-time String literal (zero heap allocation)"
+  | ``LeanSVM.sysAltBn128GroupOp =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let r3 ← valToReg (vals.getD 3 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_alt_bn128_group_op" #[r0, r1, r2, r3])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysAltBn128Compression =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let r3 ← valToReg (vals.getD 3 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_alt_bn128_compression" #[r0, r1, r2, r3])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysPoseidon =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let r3 ← valToReg (vals.getD 3 .erased)
+    let r4 ← valToReg (vals.getD 4 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_poseidon" #[r0, r1, r2, r3, r4])
     return some (.ctorVal 0 #[.reg res, .erased])
   | ``LeanSVM.sysInvokeSignedC =>
     let r0 ← valToReg (vals.getD 0 .erased)
@@ -1109,7 +1156,9 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
     let hit := match d.value with
       | .const n _ _ _ =>
         let (baseName, _) := stripRedArg n
-        baseName == ``LeanSVM.sysGetClock || baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysInvokeSignedC
+        baseName == ``LeanSVM.sysGetClock || baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysInvokeSignedC ||
+        baseName == ``LeanSVM.sysAltBn128GroupOp || baseName == ``LeanSVM.sysAltBn128Compression ||
+        baseName == ``LeanSVM.sysPoseidon
       | _ => false
     hit || containsSyscall k
   | .jp d k => containsSyscall d.value || containsSyscall k
@@ -1225,9 +1274,7 @@ partial def lowerCode
         | .uint32 v  => pure (.reg (← emitConst v.toUInt64))
         | .uint64 v  => pure (.reg (← emitConst v))
         | .usize v   => pure (.reg (← emitConst v))
-        | .str s     =>
-          let (off, len) ← internString s
-          pure (.strLit off len)
+        | .str s     => pure (.strLit s)
       | .proj _ idx structFid _ =>
         match envMap.getD structFid .erased with
         | .structVal fields =>

@@ -251,6 +251,19 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else (1, mem)
   else (1, mem)
 
+/-- What the runtime does with one call to a BN254 system call (`sol_alt_bn128_group_op`,
+    `sol_alt_bn128_compression`, `sol_poseidon`), given the operation and the input bytes. The
+    field and curve arithmetic is not modelled in Lean: `SvmState` carries each call as a
+    function, so a theorem about a program holds for every such function, and says nothing about
+    BN254 itself. -/
+inductive CryptoOutcome where
+  /-- The call returns `0` and writes these bytes at the result address. -/
+  | wrote (out : List UInt8)
+  /-- The call returns `1` and writes nothing (a point off the curve, a wrong input length). -/
+  | refused
+  /-- The runtime ends the program (an operation it does not know, memory the program may not use). -/
+  | aborted
+
 /-- Pure functional model of the Solana Virtual Machine state for kernel-checked proofs. -/
 structure SvmState where
   /-- Byte-addressable virtual memory (`addr -> byte`). -/
@@ -272,6 +285,13 @@ structure SvmState where
   /-- Pluggable CPI callee semantics `(mem, inv) ↦ (rc, proposedMem)` constrained by
       Agave's writable-account writeback boundary in `sysInvokeSignedC`. -/
   cpiHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
+  /-- What `sol_alt_bn128_group_op` does with an operation and its input bytes. The default refuses
+      every call, so no proof can succeed by accident in the default state. -/
+  altBn128GroupOp : UInt64 → List UInt8 → CryptoOutcome := fun _ _ => .refused
+  /-- What `sol_alt_bn128_compression` does with an operation and its input bytes. -/
+  altBn128Compression : UInt64 → List UInt8 → CryptoOutcome := fun _ _ => .refused
+  /-- What `sol_poseidon` does with its parameters, its endianness and its input values. -/
+  poseidon : UInt64 → UInt64 → List (List UInt8) → CryptoOutcome := fun _ _ _ => .refused
 
 namespace SvmState
 
@@ -925,6 +945,213 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
     | _ => false) = true := by
   rfl
 
+/-! ### Constant Bytes in Read-Only Data -/
+
+/-- The value of one hex digit. -/
+def hexDigit? (c : Char) : Option UInt8 :=
+  if '0' ≤ c ∧ c ≤ '9' then some (c.toNat - '0'.toNat).toUInt8
+  else if 'a' ≤ c ∧ c ≤ 'f' then some (c.toNat - 'a'.toNat + 10).toUInt8
+  else if 'A' ≤ c ∧ c ≤ 'F' then some (c.toNat - 'A'.toNat + 10).toUInt8
+  else none
+
+/-- The bytes a list of hex digits spells, two digits a byte, the high one first. -/
+def decodeHexChars : List Char → Option (List UInt8)
+  | [] => some []
+  | [_] => none
+  | hi :: lo :: rest =>
+    match hexDigit? hi, hexDigit? lo, decodeHexChars rest with
+    | some h, some l, some bytes => some ((h <<< 4 ||| l) :: bytes)
+    | _, _, _ => none
+
+/-- The bytes a hex string spells, or `none` if it is not hex digits, two a byte. The compiler
+    and the model below both use this one function. -/
+def decodeHex? (hex : String) : Option (List UInt8) :=
+  decodeHexChars hex.toList
+
+/-- Write the constant bytes that the literal `hex` spells at `dst`. The compiler decodes the
+    literal, keeps the bytes in `.rodata` and emits one `sol_memcpy_(dst, &rodata, len)`: the
+    bytes cost no stack and no instructions of their own. A literal that is not hex is refused
+    when the program is compiled. -/
+@[noinline] def sysConstBytes (dst : Ptr) (hex : String) (s : SvmState) : SvmStep Unit :=
+  match decodeHex? hex with
+  | some bytes => .ok () (s.writeBytes dst bytes)
+  | none => .err Err.invalidArgument s
+
+/-- **THEOREM (`sysConstBytes_spec`)**: for a literal that spells `bytes`, exactly those bytes are
+    written at `dst`, and every byte outside them is unchanged (by `writeBytes_mem_outside`). -/
+theorem sysConstBytes_spec (dst : Ptr) (hex : String) (bytes : List UInt8) (s : SvmState)
+    (h : decodeHex? hex = some bytes) :
+    sysConstBytes dst hex s = .ok () (s.writeBytes dst bytes) := by
+  simp [sysConstBytes, h]
+
+/-- `decodeHex?` on a known value, checked by the kernel. -/
+theorem decodeHex_example : decodeHex? "00ff1Ab2" = some [0x00, 0xff, 0x1a, 0xb2] ∧
+    decodeHex? "abc" = none ∧ decodeHex? "zz" = none ∧ decodeHex? "" = some [] := by
+  decide
+
+/-! ### BN254 Curve Syscall Intrinsics (`sol_alt_bn128_group_op`, `sol_alt_bn128_compression`) -/
+
+/- The operations of the two calls, on big-endian points (Agave `solana-bn254` 3.2.1). -/
+namespace AltBn128
+  /-- G1 addition: 128 input bytes (two points), 64 output bytes. -/
+  abbrev g1AddBe         : UInt64 := 0
+  /-- G1 scalar multiplication: 96 input bytes (a point, a 32-byte scalar), 64 output bytes. -/
+  abbrev g1MulBe         : UInt64 := 2
+  /-- Pairing check: 192 input bytes a pair (G1, G2), 32 output bytes ending in `1` when the
+      product of the pairings is one. -/
+  abbrev pairingBe       : UInt64 := 3
+  /-- `sol_alt_bn128_compression`: a 64-byte G1 point to its 32 compressed bytes. -/
+  abbrev g1CompressBe    : UInt64 := 0
+  /-- `sol_alt_bn128_compression`: a 32-byte compressed G1 point to its 64 bytes. -/
+  abbrev g1DecompressBe  : UInt64 := 1
+  /-- `sol_alt_bn128_compression`: a 128-byte G2 point to its 64 compressed bytes. -/
+  abbrev g2CompressBe    : UInt64 := 2
+  /-- `sol_alt_bn128_compression`: a 64-byte compressed G2 point to its 128 bytes. -/
+  abbrev g2DecompressBe  : UInt64 := 3
+
+  /-- How many bytes `sol_alt_bn128_group_op` writes for an operation named above. The runtime
+      writes exactly that many or returns an error. `none` for any other operation: the model
+      then lets the runtime's function write any length. -/
+  def groupOpOutputLen? (op : UInt64) : Option Nat :=
+    if op == g1AddBe then some 64
+    else if op == g1MulBe then some 64
+    else if op == pairingBe then some 32
+    else none
+
+  /-- The same for `sol_alt_bn128_compression`. -/
+  def compressionOutputLen? (op : UInt64) : Option Nat :=
+    if op == g1CompressBe then some 32
+    else if op == g1DecompressBe then some 64
+    else if op == g2CompressBe then some 64
+    else if op == g2DecompressBe then some 128
+    else none
+end AltBn128
+
+/-- An output has the length the operation writes, where that length is known. -/
+def CryptoOutcome.fits (len? : Option Nat) (out : List UInt8) : Bool :=
+  match len? with
+  | some n => out.length == n
+  | none => true
+
+/-- Apply a BN254 system call's outcome: write the result and return `0`, return `1` and write
+    nothing, or end the program. An output of the wrong length for a known operation is an error,
+    as it is in the runtime. -/
+def SvmState.applyCryptoOutcome (s : SvmState) (resultPtr : UInt64) (len? : Option Nat) :
+    CryptoOutcome → SvmStep UInt64
+  | .wrote out => if CryptoOutcome.fits len? out then .ok 0 (s.writeBytes resultPtr out) else .ok 1 s
+  | .refused   => .ok 1 s
+  | .aborted   => .err Err.invalidArgument s
+
+/-- BN254 group operation `op` over the `inputLen` bytes at `inputPtr`, writing the result at
+    `resultPtr`, via `sol_alt_bn128_group_op(op, input, input_len, result)`. Returns `0` on
+    success and `1` when the runtime refuses the input. -/
+@[noinline] def sysAltBn128GroupOp (op inputPtr inputLen resultPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
+  s.applyCryptoOutcome resultPtr (AltBn128.groupOpOutputLen? op)
+    (s.altBn128GroupOp op (s.readBytes inputPtr inputLen.toNat))
+
+/-- BN254 point compression or decompression `op` over the `inputLen` bytes at `inputPtr`, writing
+    the result at `resultPtr`, via `sol_alt_bn128_compression(op, input, input_len, result)`. -/
+@[noinline] def sysAltBn128Compression (op inputPtr inputLen resultPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
+  s.applyCryptoOutcome resultPtr (AltBn128.compressionOutputLen? op)
+    (s.altBn128Compression op (s.readBytes inputPtr inputLen.toNat))
+
+/-- **THEOREM (`applyCryptoOutcome_ok_zero_iff`)**: a BN254 system call returns `0` exactly when the
+    runtime wrote a result of the operation's length, and the state after it is the state before
+    with that result written. -/
+theorem SvmState.applyCryptoOutcome_ok_zero_iff (s s' : SvmState) (resultPtr : UInt64)
+    (len? : Option Nat) (o : CryptoOutcome) :
+    s.applyCryptoOutcome resultPtr len? o = .ok 0 s' ↔
+      ∃ out, o = .wrote out ∧ CryptoOutcome.fits len? out = true ∧ s' = s.writeBytes resultPtr out := by
+  cases o with
+  | wrote out =>
+    by_cases hfit : CryptoOutcome.fits len? out = true
+    · simp only [SvmState.applyCryptoOutcome, hfit, ↓reduceIte, SvmStep.ok.injEq, true_and,
+        CryptoOutcome.wrote.injEq]
+      constructor
+      · intro h; exact ⟨out, rfl, hfit, h.symm⟩
+      · rintro ⟨out', rfl, _, h⟩; exact h.symm
+    · simp only [SvmState.applyCryptoOutcome, hfit, Bool.false_eq_true, ↓reduceIte, SvmStep.ok.injEq,
+        CryptoOutcome.wrote.injEq]
+      constructor
+      · intro h; exact absurd h.1 (by decide)
+      · rintro ⟨out', rfl, hfit', _⟩; exact absurd hfit' hfit
+  | refused =>
+    simp only [SvmState.applyCryptoOutcome, SvmStep.ok.injEq]
+    constructor
+    · intro h; exact absurd h.1 (by decide)
+    · rintro ⟨_, h, _⟩; cases h
+  | aborted =>
+    simp only [SvmState.applyCryptoOutcome]
+    constructor
+    · intro h; cases h
+    · rintro ⟨_, h, _⟩; cases h
+
+/-- **THEOREM (`sysAltBn128GroupOp_ok_zero_iff`)**: `sol_alt_bn128_group_op` returns `0` exactly
+    when the runtime's curve function wrote a result of the operation's length for this
+    operation and these input bytes. -/
+theorem sysAltBn128GroupOp_ok_zero_iff (op inputPtr inputLen resultPtr : UInt64) (s s' : SvmState) :
+    sysAltBn128GroupOp op inputPtr inputLen resultPtr s = .ok 0 s' ↔
+      ∃ out, s.altBn128GroupOp op (s.readBytes inputPtr inputLen.toNat) = .wrote out ∧
+        CryptoOutcome.fits (AltBn128.groupOpOutputLen? op) out = true ∧
+        s' = s.writeBytes resultPtr out :=
+  s.applyCryptoOutcome_ok_zero_iff s' resultPtr _ _
+
+/-- **THEOREM (`sysAltBn128Compression_ok_zero_iff`)**: the same for `sol_alt_bn128_compression`. -/
+theorem sysAltBn128Compression_ok_zero_iff (op inputPtr inputLen resultPtr : UInt64) (s s' : SvmState) :
+    sysAltBn128Compression op inputPtr inputLen resultPtr s = .ok 0 s' ↔
+      ∃ out, s.altBn128Compression op (s.readBytes inputPtr inputLen.toNat) = .wrote out ∧
+        CryptoOutcome.fits (AltBn128.compressionOutputLen? op) out = true ∧
+        s' = s.writeBytes resultPtr out :=
+  s.applyCryptoOutcome_ok_zero_iff s' resultPtr _ _
+
+/-! ### Poseidon Syscall Intrinsic (`sol_poseidon`) -/
+
+namespace Poseidon
+  /-- The one parameter set the runtime has: BN254, x^5 S-boxes, as circom and light-poseidon. -/
+  abbrev bn254X5      : UInt64 := 0
+  abbrev bigEndian    : UInt64 := 0
+  abbrev littleEndian : UInt64 := 1
+  /-- The most values one call hashes. The runtime ends the program on more. -/
+  abbrev maxInputs    : UInt64 := 12
+end Poseidon
+
+/-- Read `n` Solana `SolBytes` slice descriptors `(ptr: u64, len: u64)` at `valsPtr`, one byte
+    list a slice. `sol_poseidon` takes each slice as one field element, so they stay apart. -/
+def SvmState.readSlices (s : SvmState) (valsPtr : UInt64) : Nat → List (List UInt8)
+  | 0 => []
+  | k + 1 =>
+    s.readBytes (s.readU64 valsPtr) (s.readU64 (valsPtr + 8)).toNat :: s.readSlices (valsPtr + 16) k
+
+/-- Poseidon hash of the `valsLen` values described at `valsPtr`, writing 32 bytes at `resultPtr`,
+    via `sol_poseidon(parameters, endianness, vals, vals_len, result)`. Returns `0` on success and
+    `1` when the runtime refuses the input (a value that is not below the field's modulus, or an
+    empty one). More than twelve values end the program. -/
+@[noinline] def sysPoseidon (parameters endianness valsPtr valsLen resultPtr : UInt64)
+    (s : SvmState) : SvmStep UInt64 :=
+  if valsLen > Poseidon.maxInputs then
+    .err Err.invalidArgument s
+  else
+    s.applyCryptoOutcome resultPtr (some 32)
+      (s.poseidon parameters endianness (s.readSlices valsPtr valsLen.toNat))
+
+/-- **THEOREM (`sysPoseidon_ok_zero_iff`)**: `sol_poseidon` returns `0` exactly when it was asked
+    for at most twelve values and the runtime's Poseidon function wrote 32 bytes for them. -/
+theorem sysPoseidon_ok_zero_iff (parameters endianness valsPtr valsLen resultPtr : UInt64)
+    (s s' : SvmState) :
+    sysPoseidon parameters endianness valsPtr valsLen resultPtr s = .ok 0 s' ↔
+      valsLen ≤ Poseidon.maxInputs ∧
+      ∃ out, s.poseidon parameters endianness (s.readSlices valsPtr valsLen.toNat) = .wrote out ∧
+        out.length = 32 ∧ s' = s.writeBytes resultPtr out := by
+  unfold sysPoseidon
+  by_cases hlen : valsLen > Poseidon.maxInputs
+  · simp only [hlen, ↓reduceIte]
+    constructor
+    · intro h; cases h
+    · rintro ⟨hle, _⟩; exact absurd hlen (UInt64.not_lt.mpr hle)
+  · simp only [hlen, ↓reduceIte, SvmState.applyCryptoOutcome_ok_zero_iff, CryptoOutcome.fits,
+      beq_iff_eq]
+    exact ⟨fun h => ⟨UInt64.not_lt.mp hlen, h⟩, fun h => h.2⟩
+
 /-! ### Ergonomic `SolanaM` Wrappers -/
 
 @[inline] def loadU8  (ptr : Ptr) (off : UInt64 := 0) : SolanaM UInt8  := rawLoadU8  (ptr + off)
@@ -945,5 +1172,12 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
 @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len
 @[inline] def sha256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysSha256 valsPtr valsLen resultPtr
 @[inline] def getClock (outPtr : UInt64) : SolanaM UInt64 := sysGetClock outPtr
+@[inline] def constBytes (dst : Ptr) (hex : String) : SolanaM Unit := sysConstBytes dst hex
+@[inline] def altBn128GroupOp (op inputPtr inputLen resultPtr : UInt64) : SolanaM UInt64 :=
+  sysAltBn128GroupOp op inputPtr inputLen resultPtr
+@[inline] def altBn128Compression (op inputPtr inputLen resultPtr : UInt64) : SolanaM UInt64 :=
+  sysAltBn128Compression op inputPtr inputLen resultPtr
+@[inline] def poseidon (parameters endianness valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 :=
+  sysPoseidon parameters endianness valsPtr valsLen resultPtr
 
 end LeanSVM
