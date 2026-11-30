@@ -76,6 +76,19 @@ fn create_mint(
     decimals: u8,
 ) -> Address {
     let mint_addr = Address::new_unique();
+    create_mint_at(svm, payer, token_prog, mint_addr, mint_auth, decimals);
+    mint_addr
+}
+
+/// The same, at an address the caller chooses.
+fn create_mint_at(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    token_prog: Address,
+    mint_addr: Address,
+    mint_auth: Address,
+    decimals: u8,
+) {
     svm.set_account(
         mint_addr,
         Account {
@@ -97,7 +110,6 @@ fn create_mint(
         data,
     };
     send_ix(svm, payer, &[], ix).expect("InitializeMint2 failed");
-    mint_addr
 }
 
 /// Create and initialize a real SPL Token or SPL Token-2022 TokenAccount.
@@ -109,6 +121,19 @@ fn create_token_account(
     owner: Address,
 ) -> Address {
     let acc_addr = Address::new_unique();
+    create_token_account_at(svm, payer, token_prog, acc_addr, mint, owner);
+    acc_addr
+}
+
+/// The same, at an address the caller chooses.
+fn create_token_account_at(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    token_prog: Address,
+    acc_addr: Address,
+    mint: Address,
+    owner: Address,
+) {
     svm.set_account(
         acc_addr,
         Account {
@@ -131,7 +156,6 @@ fn create_token_account(
         data,
     };
     send_ix(svm, payer, &[], ix).expect("InitializeAccount3 failed");
-    acc_addr
 }
 
 /// Mint SPL Token or Token-2022 tokens into `dest`.
@@ -401,9 +425,13 @@ fn test_private_spend() {
 /// Then `Examples.TimelockRing`, a ring: someone deposits 4 SOL into it. The pool refuses to spend
 /// that note for anyone but the ring's authority, which only the ring's program can make sign. The
 /// ring refuses before its slot, and from that slot on the holder's proof takes the 4 SOL out.
+///
+/// Then tokens. 250.75 of an SPL token goes in, 100.25 comes out to a token account, and the rest is
+/// split between two notes inside the pool. A Token-2022 token is deposited into the ring and taken
+/// out through it. A token's note cannot be taken out as SOL or as another token.
 fn test_shielded_pool() {
     use shielded_pool_fixture::*;
-    const POOL_LEN: usize = 1728;
+    const POOL_LEN: usize = 1768;
     const NULLIFIER_RENT: u64 = 890_880;
     const NEVER_A_ROOT: [u8; 32] = [0x11; 32];
     const NO_RING: [u8; 32] = [0; 32];
@@ -433,7 +461,19 @@ fn test_shielded_pool() {
     let lamports = |svm: &LiteSVM, address: &Address| svm.get_account(address).unwrap().lamports;
     // A nullifier's account is spent once this program owns it.
     let spent = |svm: &LiteSVM, account: &Address| svm.get_account(account).map(|a| a.owner == program_id).unwrap_or(false);
-    let init = || Instruction { program_id, accounts: vec![AccountMeta::new(pool, false)], data: vec![0u8] };
+    // The pool's authority is the program address of the seeds "pool" and the pool's address. It controls
+    // the pool's token accounts, and init has the runtime show that the account it is given is that address.
+    let (pool_authority, pool_bump) = Address::find_program_address(&[b"pool", pool.as_ref()], &program_id);
+    let init_with = |authority: Address, bump: u8| Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(pool, false),
+            AccountMeta::new(authority, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: vec![0u8, bump],
+    };
+    let init = || init_with(pool_authority, pool_bump);
     let deposit_into = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32], ring: &[u8; 32]| Instruction {
         program_id,
         accounts: vec![
@@ -483,6 +523,8 @@ fn test_shielded_pool() {
 
     // 1. Init: the empty tree's root, once.
     assert!(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY)).is_err(), "deposit before init");
+    assert!(send(&mut svm, init_with(stranger, pool_bump)).is_err(), "an init with an authority that is not the pool's");
+    assert!(send(&mut svm, init_with(pool_authority, pool_bump.wrapping_sub(1))).is_err(), "an init with another last seed");
     let c_init = send(&mut svm, init()).expect("init failed").compute_units_consumed;
     assert_eq!(root(&svm), EMPTY_ROOT, "the empty tree's root");
     assert!(send(&mut svm, init()).is_err(), "a second init");
@@ -582,11 +624,6 @@ fn test_shielded_pool() {
     // What is left in the pool is the two other deposits, 5 SOL and 1 SOL, and the 6.89 SOL the holder kept.
     assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + LATE_AMOUNT + KEPT);
 
-    println!(
-        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={} (any amount, private transfers, rings, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
-        so.len(), c_init, c_deposit, c_withdraw, c_transfer
-    );
-
     // 9. A ring. Examples.TimelockRing runs at its own address, and its config account holds the slot from
     //    which its notes may move, the pool's address and the last seed of its authority's address. The
     //    authority is the address Solana derives from those seeds, which is the one the proofs were built for.
@@ -609,8 +646,8 @@ fn test_shielded_pool() {
         accounts: vec![AccountMeta::new(config, false)],
         data: [&[0u8][..], &unlock.to_le_bytes()[..], pool_program.as_ref(), &[bump][..]].concat(),
     };
-    // A spend through the ring: the ring's three accounts, then the pool's five, and the pool's own data.
-    let through_ring = |config: Address, authority: Address, pool_program: Address, to: Address, s: Spend, amount: u64| Instruction {
+    // A spend through the ring: the ring's three accounts, then the pool's own accounts and the pool's own data.
+    let ring_call = |config: Address, authority: Address, pool_program: Address, accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction {
         program_id: ring_id,
         accounts: [
             vec![
@@ -618,9 +655,12 @@ fn test_shielded_pool() {
                 AccountMeta::new_readonly(authority, false),
                 AccountMeta::new_readonly(pool_program, false),
             ],
-            spend_accounts(to, s.7),
+            accounts,
         ].concat(),
-        data: spend_data(s, amount, &NO_RING),
+        data,
+    };
+    let through_ring = |config: Address, authority: Address, pool_program: Address, to: Address, s: Spend, amount: u64| {
+        ring_call(config, authority, pool_program, spend_accounts(to, s.7), spend_data(s, amount, &NO_RING))
     };
     let fourth_account = Address::new_from_array(FOURTH_NULLIFIER_ACCOUNT);
     let fourth: Spend = (&FOURTH_A, &FOURTH_B, &FOURTH_C, &FOURTH_NULLIFIER, &FOURTH_OUT1, &FOURTH_OUT2, &FOURTH_ROOT, fourth_account);
@@ -700,9 +740,151 @@ fn test_shielded_pool() {
     assert_eq!(root(&svm), ROOT_AFTER_FOURTH, "the root after the ring's note is spent");
     ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "Custom(8)", "the ring's note a second time");
 
+    // 10. Tokens. A token's notes are of its asset, the hash of its mint's address, and its tokens are held
+    //     in a token account that the pool's authority controls.
+    let mint_authority = Keypair::new();
+    let token_mint = Address::new_from_array(TOKEN_MINT);
+    let token_recipient = Address::new_from_array(TOKEN_RECIPIENT);
+    create_mint_at(&mut svm, &payer, SPL_TOKEN_ID, token_mint, mint_authority.pubkey(), 6);
+    let holder_tokens = create_token_account(&mut svm, &payer, SPL_TOKEN_ID, token_mint, payer.pubkey());
+    mint_tokens(&mut svm, &payer, SPL_TOKEN_ID, token_mint, holder_tokens, &mint_authority, 1_000_000_000);
+    let vault = create_token_account(&mut svm, &payer, SPL_TOKEN_ID, token_mint, pool_authority);
+    let strangers_tokens = create_token_account(&mut svm, &payer, SPL_TOKEN_ID, token_mint, stranger);
+    create_token_account_at(&mut svm, &payer, SPL_TOKEN_ID, token_recipient, token_mint, stranger);
+    // A second token, of the Token-2022 program, with nine decimals.
+    let mint22 = Address::new_from_array(TOKEN22_MINT);
+    let recipient22 = Address::new_from_array(TOKEN22_RECIPIENT);
+    create_mint_at(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, mint_authority.pubkey(), 9);
+    let holder22 = create_token_account(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, payer.pubkey());
+    mint_tokens(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, holder22, &mint_authority, 500_000_000_000);
+    let vault22 = create_token_account(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, pool_authority);
+    create_token_account_at(&mut svm, &payer, SPL_TOKEN_2022_ID, recipient22, mint22, stranger);
+
+    let deposit_tokens = |token_program: Address, source: Address, vault: Address, mint: Address, amount: u64, holder_key: &[u8; 32], ring: &[u8; 32]| Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new(source, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(token_program, false),
+        ],
+        data: [&[3u8][..], &amount.to_le_bytes()[..], &holder_key[..], &ring[..]].concat(),
+    };
+    // A spend of tokens: the pool's five accounts, then the pool's token account, its authority, the mint
+    // and the token program. The data is a spend's, with 4 for its first byte.
+    let token_spend_accounts = |to: Address, nullifier_account: Address, authority: Address, vault: Address, mint: Address, token_program: Address| [
+        spend_accounts(to, nullifier_account),
+        vec![
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(authority, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(token_program, false),
+        ],
+    ].concat();
+    let token_spend_data = |s: Spend, amount: u64| -> Vec<u8> {
+        let mut data = spend_data(s, amount, &NO_RING);
+        data[0] = 4;
+        data
+    };
+    let spend_tokens = |to: Address, s: Spend, amount: u64| Instruction {
+        program_id,
+        accounts: token_spend_accounts(to, s.7, pool_authority, vault, token_mint, SPL_TOKEN_ID),
+        data: token_spend_data(s, amount),
+    };
+
+    // 10a. Deposits that are refused: into a token account the pool does not control, into the pool's token
+    //      account for another token, of nothing, and with a program that is no token program.
+    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, strangers_tokens, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)), 13, "a deposit into a token account that is not the pool's");
+    assert!(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault22, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).is_err(), "a deposit into the pool's account for another token");
+    refused_with(send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, 0, &TOKEN_KEY, &NO_RING)), 11, "a deposit of no tokens");
+    assert!(send(&mut svm, deposit_tokens(SYSTEM_PROGRAM_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).is_err(), "a deposit with no token program");
+    assert_eq!(token_balance(&svm, &vault), 0);
+    assert_eq!(root(&svm), ROOT_AFTER_FOURTH);
+
+    // 10b. 250.75 of the token goes in. The root is the one computed off chain for a leaf of that amount and
+    //      that mint's asset, so the note is of what the pool's token account received.
+    let c_token_deposit = send(&mut svm, deposit_tokens(SPL_TOKEN_ID, holder_tokens, vault, token_mint, TOKEN_AMOUNT, &TOKEN_KEY, &NO_RING)).expect("the token deposit failed").compute_units_consumed;
+    assert_eq!(token_balance(&svm, &vault), TOKEN_AMOUNT);
+    assert_eq!(root(&svm), ROOT_AFTER_TOKEN_DEPOSIT, "the root after the token deposit");
+    assert_eq!(FIFTH_ROOT, ROOT_AFTER_TOKEN_DEPOSIT);
+
+    // 10c. The token's note is not SOL and not another token. Taken out as SOL, the asset is zero and the
+    //      proof does not fit. Taken out as the second token, the asset is that mint's and it does not fit.
+    let fifth_account = Address::new_from_array(FIFTH_NULLIFIER_ACCOUNT);
+    let fifth: Spend = (&FIFTH_A, &FIFTH_B, &FIFTH_C, &FIFTH_NULLIFIER, &FIFTH_OUT1, &FIFTH_OUT2, &FIFTH_ROOT, fifth_account);
+    let pool_sol = lamports(&svm, &pool);
+    refused_with(send(&mut svm, spend(token_recipient, fifth, TOKEN_PAID)), 7, "a token's note taken out as SOL");
+    assert_eq!(lamports(&svm, &pool), pool_sol);
+    refused_with(
+        send(&mut svm, Instruction {
+            program_id,
+            accounts: token_spend_accounts(token_recipient, fifth.7, pool_authority, vault22, mint22, SPL_TOKEN_2022_ID),
+            data: token_spend_data(fifth, TOKEN_PAID),
+        }),
+        7, "a token's note taken out as another token",
+    );
+    refused_with(send(&mut svm, spend_tokens(token_recipient, fifth, TOKEN_PAID + 1)), 7, "more tokens than the proof allows");
+    refused_with(send(&mut svm, spend_tokens(strangers_tokens, fifth, TOKEN_PAID)), 7, "tokens to another token account");
+    refused_with(
+        send(&mut svm, Instruction {
+            program_id,
+            accounts: token_spend_accounts(token_recipient, fifth.7, stranger, vault, token_mint, SPL_TOKEN_ID),
+            data: token_spend_data(fifth, TOKEN_PAID),
+        }),
+        13, "an authority that is not the pool's",
+    );
+    assert!(!spent(&svm, &fifth_account));
+
+    // 10d. The withdrawal: 100.25 of the 250.75 to the recipient's token account, and 150.5 stays in a note.
+    let c_token_withdraw = send(&mut svm, spend_tokens(token_recipient, fifth, TOKEN_PAID)).expect("the token withdrawal failed").compute_units_consumed;
+    assert_eq!(TOKEN_PAID + TOKEN_LEFT, TOKEN_AMOUNT);
+    assert_eq!(token_balance(&svm, &token_recipient), TOKEN_PAID);
+    assert_eq!(token_balance(&svm, &vault), TOKEN_LEFT);
+    assert!(spent(&svm, &fifth_account));
+    assert_eq!(root(&svm), ROOT_AFTER_FIFTH);
+    refused_with(send(&mut svm, spend_tokens(token_recipient, fifth, TOKEN_PAID)), 8, "the token's note a second time");
+    // A note spent as tokens cannot be spent again as SOL either: its nullifier's account is taken.
+    refused_with(send(&mut svm, spend(token_recipient, fifth, TOKEN_PAID)), 8, "the token's note again, as SOL");
+
+    // 10e. A private transfer of tokens: the 150.5 is split between two notes, and no token moves.
+    let sixth_account = Address::new_from_array(SIXTH_NULLIFIER_ACCOUNT);
+    let sixth: Spend = (&SIXTH_A, &SIXTH_B, &SIXTH_C, &SIXTH_NULLIFIER, &SIXTH_OUT1, &SIXTH_OUT2, &SIXTH_ROOT, sixth_account);
+    send(&mut svm, spend_tokens(token_recipient, sixth, 0)).expect("the private transfer of tokens failed");
+    assert_eq!(token_balance(&svm, &vault), TOKEN_LEFT, "a private transfer moves no tokens");
+    assert_eq!(token_balance(&svm, &token_recipient), TOKEN_PAID);
+    assert!(spent(&svm, &sixth_account));
+    assert_eq!(root(&svm), ROOT_AFTER_SIXTH);
+
+    // 10f. The second token, deposited into the ring: 77 of it. The pool takes its note only through the
+    //      ring, which passes the pool's nine accounts on as they came and adds its authority.
+    send(&mut svm, deposit_tokens(SPL_TOKEN_2022_ID, holder22, vault22, mint22, TOKEN22_AMOUNT, &TOKEN22_KEY, &RING)).expect("the deposit of the second token failed");
+    assert_eq!(token_balance(&svm, &vault22), TOKEN22_AMOUNT);
+    assert_eq!(root(&svm), ROOT_AFTER_TOKEN22_DEPOSIT);
+    let seventh_account = Address::new_from_array(SEVENTH_NULLIFIER_ACCOUNT);
+    let seventh: Spend = (&SEVENTH_A, &SEVENTH_B, &SEVENTH_C, &SEVENTH_NULLIFIER, &SEVENTH_OUT1, &SEVENTH_OUT2, &SEVENTH_ROOT, seventh_account);
+    let seventh_accounts = || token_spend_accounts(recipient22, seventh.7, pool_authority, vault22, mint22, SPL_TOKEN_2022_ID);
+    refused_with(
+        send(&mut svm, Instruction { program_id, accounts: seventh_accounts(), data: token_spend_data(seventh, TOKEN22_AMOUNT) }),
+        7, "a ringed token note with no ring",
+    );
+    let c_ring_token_spend = send(&mut svm, ring_call(config, authority, program_id, seventh_accounts(), token_spend_data(seventh, TOKEN22_AMOUNT)))
+        .expect("the spend of tokens through the ring failed").compute_units_consumed;
+    assert_eq!(token_balance(&svm, &recipient22), TOKEN22_AMOUNT);
+    assert_eq!(token_balance(&svm, &vault22), 0);
+    assert!(spent(&svm, &seventh_account));
+    assert_eq!(root(&svm), ROOT_AFTER_SEVENTH);
+    // SOL in the pool is what it was before the tokens came.
+    assert_eq!(lamports(&svm, &pool), pool_sol);
+
     println!(
-        "[PASS] TimelockRing | .so = {:>6} B | CUs: init={}, spend through the ring={} (a ring's notes move only when its authority signs, from its slot on)",
-        ring_so.len(), c_ring_init, c_ring_spend
+        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={}, token deposit={}, token withdraw={} (SOL and tokens, any amount, private transfers, rings, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
+        so.len(), c_init, c_deposit, c_withdraw, c_transfer, c_token_deposit, c_token_withdraw
+    );
+    println!(
+        "[PASS] TimelockRing | .so = {:>6} B | CUs: init={}, spend through the ring={}, token spend through the ring={} (a ring's notes move only when its authority signs, from its slot on)",
+        ring_so.len(), c_ring_init, c_ring_spend, c_ring_token_spend
     );
 }
 
