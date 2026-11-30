@@ -397,11 +397,16 @@ fn test_private_spend() {
 /// the proof is still good. The roots the program computes are compared with the ones
 /// `scripts/zk-fixtures` computed off chain. Each nullifier has an account of its own, and a note
 /// is spent once.
+///
+/// Then `Examples.TimelockRing`, a ring: someone deposits 4 SOL into it. The pool refuses to spend
+/// that note for anyone but the ring's authority, which only the ring's program can make sign. The
+/// ring refuses before its slot, and from that slot on the holder's proof takes the 4 SOL out.
 fn test_shielded_pool() {
     use shielded_pool_fixture::*;
     const POOL_LEN: usize = 1728;
     const NULLIFIER_RENT: u64 = 890_880;
     const NEVER_A_ROOT: [u8; 32] = [0x11; 32];
+    const NO_RING: [u8; 32] = [0; 32];
 
     let so = load_so("shielded_pool.so");
     let mut svm = LiteSVM::new();
@@ -429,28 +434,34 @@ fn test_shielded_pool() {
     // A nullifier's account is spent once this program owns it.
     let spent = |svm: &LiteSVM, account: &Address| svm.get_account(account).map(|a| a.owner == program_id).unwrap_or(false);
     let init = || Instruction { program_id, accounts: vec![AccountMeta::new(pool, false)], data: vec![0u8] };
-    let deposit = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32]| Instruction {
+    let deposit_into = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32], ring: &[u8; 32]| Instruction {
         program_id,
         accounts: vec![
             AccountMeta::new(depositor, signs),
             AccountMeta::new(pool, false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
         ],
-        data: [&[1u8][..], &amount.to_le_bytes()[..], &holder_key[..]].concat(),
+        data: [&[1u8][..], &amount.to_le_bytes()[..], &holder_key[..], &ring[..]].concat(),
+    };
+    let deposit = |depositor: Address, signs: bool, amount: u64, holder_key: &[u8; 32]| {
+        deposit_into(depositor, signs, amount, holder_key, &NO_RING)
     };
     // A spend: the proof's three points, the nullifier, the two new leaves, the root the proof was built
     // against, and the address of the nullifier's account.
     type Spend<'a> = (&'a [u8; 32], &'a [u8; 64], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], &'a [u8; 32], Address);
+    // The instruction data of a spend ends with the ring of its two new notes.
+    let spend_data = |s: Spend, amount: u64, out_ring: &[u8; 32]| -> Vec<u8> {
+        [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..], &out_ring[..]].concat()
+    };
+    let spend_accounts = |to: Address, nullifier_account: Address| vec![
+        AccountMeta::new(pool, false),
+        AccountMeta::new(to, false),
+        AccountMeta::new(nullifier_account, false),
+        AccountMeta::new(payer.pubkey(), true),
+        AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+    ];
     let spend = |to: Address, s: Spend, amount: u64| Instruction {
-        program_id,
-        accounts: vec![
-            AccountMeta::new(pool, false),
-            AccountMeta::new(to, false),
-            AccountMeta::new(s.7, false),
-            AccountMeta::new(payer.pubkey(), true),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
-        ],
-        data: [&[2u8][..], &s.0[..], &s.1[..], &s.2[..], &s.3[..], &s.4[..], &s.5[..], &amount.to_le_bytes()[..], &s.6[..]].concat(),
+        program_id, accounts: spend_accounts(to, s.7), data: spend_data(s, amount, &NO_RING),
     };
     let first_account = Address::new_from_array(FIRST_NULLIFIER_ACCOUNT);
     let second_account = Address::new_from_array(SECOND_NULLIFIER_ACCOUNT);
@@ -490,6 +501,10 @@ fn test_shielded_pool() {
     assert!(send(&mut svm, deposit(stranger, false, DEPOSITED, &HOLDER_KEY)).is_err(), "an unsigned deposit");
     refused_with(send(&mut svm, deposit(payer.pubkey(), true, 0, &HOLDER_KEY)), 11, "a deposit of nothing");
     refused_with(send(&mut svm, deposit(payer.pubkey(), true, DEPOSITED, &[0xff; 32])), 1, "a key that is no field element");
+    refused_with(send(&mut svm, deposit_into(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY, &[0xff; 32])), 1, "a ring that is no field element");
+    let mut short = deposit(payer.pubkey(), true, DEPOSITED, &HOLDER_KEY);
+    short.data.truncate(41);
+    assert!(send(&mut svm, short).is_err(), "a deposit that names no ring");
     assert_eq!(root(&svm), ROOT_AFTER_TWO);
     assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + DEPOSITED);
 
@@ -503,6 +518,11 @@ fn test_shielded_pool() {
     refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.5, first.4, first.6, first.7), WITHDRAWN)), 7, "the two new notes the other way round");
     refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, &SECOND_NULLIFIER, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another nullifier");
     refused_with(send(&mut svm, spend(recipient, (second.0, second.1, second.2, first.3, first.4, first.5, first.6, first.7), WITHDRAWN)), 7, "another proof");
+    // The proof says its two new notes are in no ring, so they cannot be put in one.
+    refused_with(
+        send(&mut svm, Instruction { program_id, accounts: spend_accounts(recipient, first.7), data: spend_data(first, WITHDRAWN, &RING) }),
+        7, "new notes in a ring the proof does not name",
+    );
     // A root the pool never had, or has not reached yet, is refused before the proof is looked at (error 12).
     refused_with(send(&mut svm, spend(recipient, (first.0, first.1, first.2, first.3, first.4, first.5, &NEVER_A_ROOT, first.7), WITHDRAWN)), 12, "a root the pool never had");
     refused_with(send(&mut svm, spend(recipient, second, 0)), 12, "a root the pool has not reached");
@@ -563,8 +583,126 @@ fn test_shielded_pool() {
     assert_eq!(lamports(&svm, &pool), pool_before + OTHER_AMOUNT + LATE_AMOUNT + KEPT);
 
     println!(
-        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={} (any amount, private transfers, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
+        "[PASS] ShieldedPool | .so = {:>6} B | CUs: init={}, deposit={}, withdraw={}, transfer={} (any amount, private transfers, rings, an account a nullifier, last 32 roots, 20-level Poseidon tree + Groth16)",
         so.len(), c_init, c_deposit, c_withdraw, c_transfer
+    );
+
+    // 9. A ring. Examples.TimelockRing runs at its own address, and its config account holds the slot from
+    //    which its notes may move, the pool's address and the last seed of its authority's address. The
+    //    authority is the address Solana derives from those seeds, which is the one the proofs were built for.
+    const CONFIG_LEN: usize = 56;
+    let ring_so = load_so("timelock_ring.so");
+    let ring_id = Address::new_from_array(TIMELOCK_PROGRAM_ID);
+    let config = Address::new_from_array(TIMELOCK_CONFIG);
+    let authority = Address::new_from_array(TIMELOCK_AUTHORITY);
+    assert_eq!(
+        Address::find_program_address(&[b"ring", config.as_ref()], &ring_id), (authority, TIMELOCK_BUMP),
+        "the ring's authority is the program address of its seeds"
+    );
+    svm.add_program(ring_id, &ring_so).unwrap();
+    let ring_config = |svm: &mut LiteSVM, address: Address| svm.set_account(address, Account {
+        lamports: 2_000_000, data: vec![0u8; CONFIG_LEN], owner: ring_id, ..Default::default()
+    }).unwrap();
+    ring_config(&mut svm, config);
+    let ring_init = |config: Address, unlock: u64, pool_program: Address, bump: u8| Instruction {
+        program_id: ring_id,
+        accounts: vec![AccountMeta::new(config, false)],
+        data: [&[0u8][..], &unlock.to_le_bytes()[..], pool_program.as_ref(), &[bump][..]].concat(),
+    };
+    // A spend through the ring: the ring's three accounts, then the pool's five, and the pool's own data.
+    let through_ring = |config: Address, authority: Address, pool_program: Address, to: Address, s: Spend, amount: u64| Instruction {
+        program_id: ring_id,
+        accounts: [
+            vec![
+                AccountMeta::new_readonly(config, false),
+                AccountMeta::new_readonly(authority, false),
+                AccountMeta::new_readonly(pool_program, false),
+            ],
+            spend_accounts(to, s.7),
+        ].concat(),
+        data: spend_data(s, amount, &NO_RING),
+    };
+    let fourth_account = Address::new_from_array(FOURTH_NULLIFIER_ACCOUNT);
+    let fourth: Spend = (&FOURTH_A, &FOURTH_B, &FOURTH_C, &FOURTH_NULLIFIER, &FOURTH_OUT1, &FOURTH_OUT2, &FOURTH_ROOT, fourth_account);
+    let ring_refused_with = |result: litesvm::types::TransactionResult, error: &str, what: &str| {
+        let failed = result.err().unwrap_or_else(|| panic!("TimelockRing accepted {what}"));
+        assert!(
+            format!("{:?}", failed.err).contains(error),
+            "TimelockRing refused {what} with {:?}, expected {error}", failed.err
+        );
+    };
+
+    // 9a. The ring's config is written once. Before it is, the ring does nothing.
+    let unlock_slot = svm.get_sysvar::<Clock>().slot + 1_000;
+    ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "UninitializedAccount", "a spend before its init");
+    let c_ring_init = send(&mut svm, ring_init(config, unlock_slot, program_id, TIMELOCK_BUMP)).expect("the ring's init failed").compute_units_consumed;
+    ring_refused_with(send(&mut svm, ring_init(config, 0, program_id, TIMELOCK_BUMP)), "AccountAlreadyInitialized", "a second init that would open it at once");
+    ring_refused_with(send(&mut svm, ring_init(stranger, 0, program_id, TIMELOCK_BUMP)), "IllegalOwner", "an init of an account that is not its own");
+
+    // 9b. A deposit of 4 SOL into the ring. Anyone can make one: the ring is only a value in the leaf.
+    let pool_ringed = lamports(&svm, &pool);
+    send(&mut svm, deposit_into(payer.pubkey(), true, LOCKED_AMOUNT, &LOCKED_KEY, &RING)).expect("the deposit into the ring failed");
+    assert_eq!(root(&svm), ROOT_AFTER_LOCKED, "the root after the deposit into the ring");
+    assert_eq!(FOURTH_ROOT, ROOT_AFTER_LOCKED);
+
+    // 9c. The holder's proof is good, and the pool still does not take it without the ring: with no
+    //     authority the note is in no ring, and the proof does not fit (error 7). The authority cannot sign
+    //     a transaction, having no key. Another account that does sign is another ring.
+    refused_with(send(&mut svm, spend(recipient, fourth, LOCKED_AMOUNT)), 7, "a ringed note with no ring");
+    let with_sixth = |sixth: AccountMeta| Instruction {
+        program_id,
+        accounts: [spend_accounts(recipient, fourth.7), vec![sixth]].concat(),
+        data: spend_data(fourth, LOCKED_AMOUNT, &NO_RING),
+    };
+    let unsigned = send(&mut svm, with_sixth(AccountMeta::new_readonly(authority, false)));
+    assert!(
+        format!("{:?}", unsigned.err().expect("ShieldedPool took a ring's note without its signature").err).contains("MissingRequiredSignature"),
+        "the authority named and not signing"
+    );
+    let impostor = Keypair::new();
+    svm.expire_blockhash();
+    refused_with(
+        send_ix(&mut svm, &payer, &[&impostor], with_sixth(AccountMeta::new_readonly(impostor.pubkey(), true))),
+        7, "a ringed note signed for by another account",
+    );
+
+    // 9d. Through the ring, before its slot: the ring refuses (its error 20) and calls nothing.
+    assert!(svm.get_sysvar::<Clock>().slot < unlock_slot);
+    ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "Custom(20)", "a spend before its slot");
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.slot = unlock_slot - 1;
+    svm.set_sysvar::<Clock>(&clock);
+    ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "Custom(20)", "a spend one slot early");
+    // The ring calls the pool its config names and no other program.
+    ring_refused_with(send(&mut svm, through_ring(config, authority, stranger, recipient, fourth, LOCKED_AMOUNT)), "IncorrectProgramId", "a call into another program");
+    // Another ring, open from slot 0, cannot move this ring's notes: its own authority is another address,
+    // and the runtime does not let it sign for this one.
+    let open_config = Address::new_unique();
+    let (open_authority, open_bump) = Address::find_program_address(&[b"ring", open_config.as_ref()], &ring_id);
+    ring_config(&mut svm, open_config);
+    send(&mut svm, ring_init(open_config, 0, program_id, open_bump)).expect("the open ring's init failed");
+    assert!(send(&mut svm, through_ring(open_config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)).is_err(), "another ring signing for this one");
+    ring_refused_with(send(&mut svm, through_ring(open_config, open_authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "Custom(7)", "another ring spending this ring's note as its own");
+    assert!(!spent(&svm, &fourth_account), "a refused spend marks no nullifier");
+    assert_eq!(root(&svm), ROOT_AFTER_LOCKED);
+    assert_eq!(lamports(&svm, &pool), pool_ringed + LOCKED_AMOUNT);
+
+    // 9e. From its slot on, the ring calls the pool with its authority signing, and the pool checks the proof
+    //     as it does any other: one lamport more than the note holds is refused by the pool (error 7).
+    clock.slot = unlock_slot;
+    svm.set_sysvar::<Clock>(&clock);
+    ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT + 1)), "Custom(7)", "more than the ring's note holds");
+    let recipient_ringed = lamports(&svm, &recipient);
+    let c_ring_spend = send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)).expect("the spend through the ring failed").compute_units_consumed;
+    assert_eq!(lamports(&svm, &recipient), recipient_ringed + LOCKED_AMOUNT);
+    assert_eq!(lamports(&svm, &pool), pool_ringed);
+    assert!(spent(&svm, &fourth_account), "the ring's note is spent");
+    assert_eq!(root(&svm), ROOT_AFTER_FOURTH, "the root after the ring's note is spent");
+    ring_refused_with(send(&mut svm, through_ring(config, authority, program_id, recipient, fourth, LOCKED_AMOUNT)), "Custom(8)", "the ring's note a second time");
+
+    println!(
+        "[PASS] TimelockRing | .so = {:>6} B | CUs: init={}, spend through the ring={} (a ring's notes move only when its authority signs, from its slot on)",
+        ring_so.len(), c_ring_init, c_ring_spend
     );
 }
 

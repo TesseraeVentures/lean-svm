@@ -12,6 +12,7 @@ lake exe lean-svm build Examples.Vault        Examples.Vault.entrypoint        -
 lake exe lean-svm build Examples.HashCheck    Examples.HashCheck.entrypoint    -o build/hashcheck.so
 lake exe lean-svm build Examples.PrivateSpend Examples.PrivateSpend.entrypoint -o build/private_spend.so
 lake exe lean-svm build Examples.ShieldedPool Examples.ShieldedPool.entrypoint -o build/shielded_pool.so
+lake exe lean-svm build Examples.TimelockRing Examples.TimelockRing.entrypoint -o build/timelock_ring.so
 lake exe lean-svm build Examples.Amm          Examples.Amm.entrypoint          -o build/amm.so
 lake exe lean-svm build Examples.Lending      Examples.Lending.entrypoint      -o build/lending.so
 lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -o build/dutch_auction.so

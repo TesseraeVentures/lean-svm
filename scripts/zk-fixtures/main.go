@@ -5,7 +5,7 @@
 //	Examples/PrivateSpendKey.lean            a Groth16 verifying key, as constants
 //	svm-runner/src/private_spend_fixture.rs  one proof, with its commitment and nullifier
 //	Examples/ShieldedPoolKey.lean            the pool's key, and its tree's empty hashes
-//	svm-runner/src/shielded_pool_fixture.rs  two deposits, and proofs of three spends
+//	svm-runner/src/shielded_pool_fixture.rs  deposits, and proofs of four spends
 //
 // Both circuits are about a note that only its holder can spend. The holder keeps a secret. What
 // the chain is shown of it is Poseidon(1, secret), and spending it shows Poseidon(2, secret), its
@@ -13,13 +13,21 @@
 //
 //   - Spend proves knowledge of the secret behind a commitment. Its one public input is
 //     Poseidon(commitment, nullifier).
+//
 //   - Transact is for a pool whose notes hold any amount. A note's leaf in the pool's Merkle tree
-//     is Poseidon(amount, Poseidon(1, secret)). The proof spends one note of the tree, without
+//     is Poseidon(amount, Poseidon(1, secret), ring), where ring is zero for a note in no ring. The proof spends one note of the tree, without
 //     saying which, pays any part of it out in the open (possibly nothing), and leaves the rest in
 //     two new notes whose amounts add up. Its one public input is
-//     Poseidon(root, nullifier, first new leaf, second new leaf, amount paid, recipient). With
+//     Poseidon(root, nullifier, first new leaf, second new leaf, amount paid, recipient, ring of
+//     the note spent, ring of the new notes). With
 //     nothing paid out it is a private transfer: the chain sees a nullifier and two leaves, and no
 //     amount.
+//
+//     A note can belong to a ring: a program that decides when its notes move. The ring is in
+//     the leaf, Poseidon(amount, holder's key, ring), and the ring of the note spent and the ring
+//     of the two new notes are in the public input. The pool spends a ringed note only when the
+//     ring's authority signs, which only the ring's program can make it do. Examples.TimelockRing
+//     is such a program: its notes move only from a given slot on.
 //
 // The programs compute each public input on chain with sol_poseidon.
 //
@@ -82,6 +90,8 @@ type Transact struct {
 	OutAmount1  frontend.Variable
 	OutKey1     frontend.Variable
 	OutKey2     frontend.Variable
+	InRing      frontend.Variable
+	OutRing     frontend.Variable
 	Root        frontend.Variable
 	RecipientHi frontend.Variable
 	RecipientLo frontend.Variable
@@ -90,7 +100,7 @@ type Transact struct {
 }
 
 func (c *Transact) Define(api frontend.API) error {
-	leaf := gnarksdk.Poseidon(api, c.Amount, gnarksdk.Poseidon(api, holderDomain, c.Secret))
+	leaf := gnarksdk.Poseidon(api, c.Amount, gnarksdk.Poseidon(api, holderDomain, c.Secret), c.InRing)
 	nullifier := gnarksdk.Poseidon(api, nullifierDomain, c.Secret)
 	// Nothing is made or lost: what is paid and the two new notes add up to the note spent. All
 	// four amounts are below 2^64, so no difference wrapped around the field.
@@ -99,8 +109,8 @@ func (c *Transact) Define(api frontend.API) error {
 	api.ToBinary(c.Paid, amountBits)
 	api.ToBinary(c.OutAmount1, amountBits)
 	api.ToBinary(outAmount2, amountBits)
-	out1 := gnarksdk.Poseidon(api, c.OutAmount1, c.OutKey1)
-	out2 := gnarksdk.Poseidon(api, outAmount2, c.OutKey2)
+	out1 := gnarksdk.Poseidon(api, c.OutAmount1, c.OutKey1, c.OutRing)
+	out2 := gnarksdk.Poseidon(api, outAmount2, c.OutKey2, c.OutRing)
 	node := leaf
 	for level, bit := range api.ToBinary(c.Index, depth) {
 		left := api.Select(bit, c.Path[level], node)
@@ -109,7 +119,7 @@ func (c *Transact) Define(api frontend.API) error {
 	}
 	api.AssertIsEqual(node, c.Root)
 	api.AssertIsEqual(c.PublicHash,
-		gnarksdk.Poseidon(api, c.Root, nullifier, out1, out2, c.Paid, c.RecipientHi, c.RecipientLo))
+		gnarksdk.Poseidon(api, c.Root, nullifier, out1, out2, c.Paid, c.RecipientHi, c.RecipientLo, c.InRing, c.OutRing))
 	return nil
 }
 
@@ -356,16 +366,28 @@ func onCurve(b []byte) bool {
 	return new(big.Int).Exp(x2, half, curveP).Cmp(big.NewInt(1)) == 0
 }
 
-// nullifierAccount is the address of a nullifier's account under the program, if it has one.
-func nullifierAccount(programID []byte, nullifier *big.Int) ([]byte, bool) {
+// programAddress is the address a program's seeds derive, and if it is one: the hash must
+// not be a point of the curve.
+func programAddress(programID []byte, seeds ...[]byte) ([]byte, bool) {
 	h := sha256.New()
-	h.Write(nullifierTag)
-	h.Write(field(nullifier))
-	h.Write([]byte{255})
+	for _, seed := range seeds {
+		h.Write(seed)
+	}
 	h.Write(programID)
 	h.Write([]byte("ProgramDerivedAddress"))
 	address := h.Sum(nil)
 	return address, !onCurve(address)
+}
+
+// nullifierAccount is the address of a nullifier's account under the program, if it has one.
+func nullifierAccount(programID []byte, nullifier *big.Int) ([]byte, bool) {
+	return programAddress(programID, nullifierTag, field(nullifier), []byte{255})
+}
+
+// ringOf is a ring as a note's leaf carries it: Poseidon of the two halves of the address of the
+// ring's authority.
+func ringOf(authority []byte) *big.Int {
+	return hash(new(big.Int).SetBytes(authority[:16]), new(big.Int).SetBytes(authority[16:]))
 }
 
 // usable is the first secret from this one on whose nullifier has an account.
@@ -448,9 +470,9 @@ func run(root string) error {
 	lateAmount := lamports("1000000000")
 
 	t := newTree()
-	t.add(hash(otherAmount, key(otherSecret)))
+	t.add(hash(otherAmount, key(otherSecret), zero))
 	rootAfterOne := t.root()
-	noteIndex := t.add(hash(deposited, key(secret)))
+	noteIndex := t.add(hash(deposited, key(secret), zero))
 	rootAfterTwo := t.root()
 
 	// built is one spend, proved against the tree as it was when it was built.
@@ -460,7 +482,7 @@ func run(root string) error {
 	}
 	// build proves one spend against the tree as it is now. The instruction names that root, and
 	// the pool takes it for as long as it is one of the last roots it has had.
-	build := func(name string, noteSecret, amount *big.Int, index int, paid, out1Amount, out1Key, out2Key *big.Int, to []byte) (*built, error) {
+	build := func(name string, noteSecret, amount *big.Int, index int, paid, out1Amount, out1Key, out2Key *big.Int, to []byte, inRing, outRing *big.Int) (*built, error) {
 		treeRoot, path := t.rootAndPath(index)
 		spent := hash(big.NewInt(nullifierDomain), noteSecret)
 		spentAccount, ok := nullifierAccount(programID, spent)
@@ -468,18 +490,20 @@ func run(root string) error {
 			return nil, fmt.Errorf("%s: the note's nullifier has no account", name)
 		}
 		out2Amount := new(big.Int).Sub(new(big.Int).Sub(amount, paid), out1Amount)
-		out1 := hash(out1Amount, out1Key)
-		out2 := hash(out2Amount, out2Key)
+		out1 := hash(out1Amount, out1Key, outRing)
+		out2 := hash(out2Amount, out2Key, outRing)
 		toHi := new(big.Int).SetBytes(to[:16])
 		toLo := new(big.Int).SetBytes(to[16:])
 		proof, err := pool.prove(name, &Transact{
-			PublicHash:  hash(treeRoot, spent, out1, out2, paid, toHi, toLo),
+			PublicHash:  hash(treeRoot, spent, out1, out2, paid, toHi, toLo, inRing, outRing),
 			Secret:      noteSecret,
 			Amount:      amount,
 			Paid:        paid,
 			OutAmount1:  out1Amount,
 			OutKey1:     out1Key,
 			OutKey2:     out2Key,
+			InRing:      inRing,
+			OutRing:     outRing,
 			Root:        treeRoot,
 			RecipientHi: toHi,
 			RecipientLo: toLo,
@@ -501,20 +525,20 @@ func run(root string) error {
 	}
 	// The first spend, a withdrawal: 3.56 SOL of the 12.45 SOL note is paid out. The 8.89 SOL
 	// left goes to a new note of the holder's, and a note of nothing beside it.
-	first, err := build("FIRST", secret, deposited, noteIndex, withdrawn, left, key(changeSecret), key(lamports("1001")), recipient)
+	first, err := build("FIRST", secret, deposited, noteIndex, withdrawn, left, key(changeSecret), key(lamports("1001")), recipient, zero, zero)
 	if err != nil {
 		return err
 	}
 	// Before it lands, someone else's deposit of 1 SOL does, and the root moves on. The proof is
 	// still good: the pool remembers the root it was built against.
-	t.add(hash(lateAmount, key(lateSecret)))
+	t.add(hash(lateAmount, key(lateSecret), zero))
 	rootAfterLate := t.root()
 	leftIndex := t.add(first.out1)
 	t.add(first.out2)
 	rootAfterFirst := t.root()
 	// The second, a private transfer: nothing is paid out. 2 SOL of the 8.89 SOL note goes to a
 	// note for the friend's key, and 6.89 SOL stays with the holder.
-	second, err := build("SECOND", changeSecret, left, leftIndex, zero, sent, key(friendSecret), key(keptSecret), recipient)
+	second, err := build("SECOND", changeSecret, left, leftIndex, zero, sent, key(friendSecret), key(keptSecret), recipient, zero, zero)
 	if err != nil {
 		return err
 	}
@@ -522,13 +546,45 @@ func run(root string) error {
 	t.add(second.out2)
 	rootAfterSecond := t.root()
 	// The third: the friend withdraws all of their 2 SOL to their own address.
-	third, err := build("THIRD", friendSecret, sent, friendIndex, sent, zero, key(lamports("1002")), key(lamports("1003")), friend)
+	third, err := build("THIRD", friendSecret, sent, friendIndex, sent, zero, key(lamports("1002")), key(lamports("1003")), friend, zero, zero)
 	if err != nil {
 		return err
 	}
 	t.add(third.out1)
 	t.add(third.out2)
 	rootAfterThird := t.root()
+
+	// A ring. Examples.TimelockRing runs at a fixed address. Its authority is the program address
+	// with the seeds "ring", the address of the ring's config account and one more byte: the
+	// highest byte for which the address exists, which the config account keeps.
+	timelockID := address(0x60)
+	config := address(0x70)
+	var authority []byte
+	bump := 255
+	for ; ; bump-- {
+		if bump < 0 {
+			return fmt.Errorf("the ring's authority has no address")
+		}
+		var ok bool
+		if authority, ok = programAddress(timelockID, []byte("ring"), config, []byte{byte(bump)}); ok {
+			break
+		}
+	}
+	ring := ringOf(authority)
+	// Someone deposits 4 SOL into the ring for a holder. The holder's proof spends that note and
+	// takes all of it out of the ring to the recipient. The pool takes it only when the ring's
+	// authority signs.
+	lockedSecret := usable(programID, lamports("666666666666666666666666666666"))
+	lockedAmount := lamports("4000000000")
+	lockedIndex := t.add(hash(lockedAmount, key(lockedSecret), ring))
+	rootAfterLocked := t.root()
+	fourth, err := build("FOURTH", lockedSecret, lockedAmount, lockedIndex, lockedAmount, zero, key(lamports("1004")), key(lamports("1005")), recipient, ring, zero)
+	if err != nil {
+		return err
+	}
+	t.add(fourth.out1)
+	t.add(fourth.out2)
+	rootAfterFourth := t.root()
 
 	var emptyHashes []byte
 	for level := 0; level < depth; level++ {
@@ -561,6 +617,17 @@ func run(root string) error {
 				"\n// The first spend: a withdrawal of 3.56 SOL to RECIPIENT.\n"+first.text+
 				"\n// The second spend: a private transfer, nothing paid out.\n"+second.text+
 				"\n// The third spend: the friend withdraws their 2 SOL to FRIEND.\n"+third.text+
+				"\n// The ring: a deposit of 4 SOL into it, and the spend that takes it out.\n"+
+				"/// Examples.TimelockRing's address.\n"+rustBytes("TIMELOCK_PROGRAM_ID", timelockID)+
+				"/// The ring's config account.\n"+rustBytes("TIMELOCK_CONFIG", config)+
+				"/// The ring's authority: the program address of the seeds \"ring\", the config's address and\n/// TIMELOCK_BUMP.\n"+rustBytes("TIMELOCK_AUTHORITY", authority)+
+				fmt.Sprintf("/// The last seed of the authority's address.\npub const TIMELOCK_BUMP: u8 = %d;\n", bump)+
+				"/// The ring as a leaf carries it: Poseidon of the two halves of the authority's address.\n"+rustBytes("RING", field(ring))+
+				"/// The deposit into the ring.\n"+rustAmount("LOCKED_AMOUNT", lockedAmount)+
+				rustBytes("LOCKED_KEY", field(key(lockedSecret)))+
+				fourth.text+
+				"/// The root after the deposit into the ring.\n"+rustBytes("ROOT_AFTER_LOCKED", field(rootAfterLocked))+
+				"/// The root after the ring's note is spent.\n"+rustBytes("ROOT_AFTER_FOURTH", field(rootAfterFourth))+
 				"\n/// The root of the empty tree.\n"+rustBytes("EMPTY_ROOT", field(t.zeros[depth]))+
 				"/// The root after the first deposit.\n"+rustBytes("ROOT_AFTER_ONE", field(rootAfterOne))+
 				"/// The root after both deposits, which the first proof is for.\n"+rustBytes("ROOT_AFTER_TWO", field(rootAfterTwo))+

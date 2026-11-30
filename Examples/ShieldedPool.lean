@@ -6,8 +6,16 @@
   of what is left, and a note of 6.89 SOL remains that only its holder can spend.
 
   A note is an amount and a secret. Its holder shows the chain Poseidon(1, secret), the holder's
-  key, and the note's leaf in the pool's Merkle tree is Poseidon(amount, holder's key). Spending
-  it shows Poseidon(2, secret), its nullifier.
+  key, and the note's leaf in the pool's Merkle tree is Poseidon(amount, holder's key, ring).
+  Spending it shows Poseidon(2, secret), its nullifier.
+
+  **Rings.** A note can belong to a ring: a program that decides when its notes move. The ring
+  in a leaf is Poseidon of the two halves of the address of the ring's authority, or zero for a
+  note in no ring. The pool spends a ringed note only when that authority signs the
+  instruction, and an authority is a program address, so only the ring's program can make it
+  sign, by calling the pool. The proof says which ring the note spent is in and which ring the
+  two new notes are in, so a ring decides if its notes may leave. `Examples.TimelockRing`
+  is a ring whose notes move only from a given slot on.
 
   - **Deposit** takes the amount from the depositor and appends the leaf to a Poseidon Merkle
     tree of depth 20, kept in the pool account as its right-hand frontier. The program makes the
@@ -15,8 +23,9 @@
   - **Spend** takes a Groth16 proof that some leaf of the tree is a note with this nullifier, and
     that the amount paid out and the amounts of two new notes add up to it. The proof's one
     public input is Poseidon(root, nullifier, first new leaf, second new leaf, amount paid,
-    recipient), which the program computes from the instruction and the recipient account's
-    address. The root is one of the last 32 the pool has had, so a proof stays good while other
+    recipient, ring of the note spent, ring of the new notes), which the program computes from
+    the instruction, the recipient account's address and the account that signed as the ring's
+    authority. The root is one of the last 32 the pool has had, so a proof stays good while other
     people's deposits and spends land ahead of it. So a proof pays one amount to one recipient
     and leaves two notes, and nobody learns which note it spends. The two new leaves join the
     tree.
@@ -37,10 +46,11 @@
 
   Accounts and instruction data, by the first byte of the data:
     0 init      [pool (writable)]                                       1 byte
-    1 deposit   [depositor (signer, writable), pool (writable), system] 1 + amount (u64) + holder's key (32)
+    1 deposit   [depositor (signer, writable), pool (writable), system] 1 + amount (u64) + holder's key (32) + ring (32)
     2 spend     [pool (writable), recipient (writable),                 1 + -A (32) + B (64) + C (32) + nullifier (32)
                  the nullifier's account (writable),                      + two new leaves (32 each) + amount paid (u64)
-                 payer (signer, writable), system]                        + the root the proof is for (32)
+                 payer (signer, writable), system,                        + the root the proof is for (32)
+                 and for a ringed note the ring's authority (signer)]     + the ring of the new notes (32)
 
   The payer funds the nullifier's account, 890,880 lamports of rent for an account with no data.
 
@@ -222,21 +232,24 @@ decreasing_by
 
 /-! ### Deposit -/
 
-/-- The leaf of a note of `amount` for this holder's key, Poseidon(amount, key), appended to the
-    tree. The amount is the one the program took, so the note holds no more than was paid. -/
-@[noinline] def depositNote (pool holderKey amount : UInt64) : SolanaM Unit := do
-  let buf ← stackAlloc 96
+/-- The leaf of a note of `amount` for this holder's key in this ring, Poseidon(amount, key,
+    ring), appended to the tree. The amount is the one the program took, so the note holds no
+    more than was paid. -/
+@[noinline] def depositNote (pool holderKey ring amount : UInt64) : SolanaM Unit := do
+  let buf ← stackAlloc 112
   writeAmountField buf amount
   storeU64 buf 32 buf
   storeU64 buf 40 32
   storeU64 buf 48 holderKey
   storeU64 buf 56 32
-  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian (buf + 32) 2 (buf + 64)
+  storeU64 buf 64 ring
+  storeU64 buf 72 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian (buf + 32) 3 (buf + 80)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
-  insertLeaf pool (buf + 64)
+  insertLeaf pool (buf + 80)
 
 def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 41) Err.invalidInstructionData
+  SolanaM.require (ixLen == 73) Err.invalidInstructionData
   let pool ← AccountView.nextCursor depositor
   let sysProg ← AccountView.nextCursor pool
   AccountView.requireNonDup depositor
@@ -249,7 +262,7 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   let amount ← rawLoadU64 (ix + 1)
   SolanaM.require (amount != 0) errAmount
   CPI.systemTransfer sysProg depositor pool amount
-  depositNote pool (ix + 9) amount
+  depositNote pool (ix + 9) (ix + 41) amount
 
 /-! ### A nullifier's account -/
 
@@ -281,13 +294,44 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   let free ← ownerIsSystem nf
   SolanaM.require (!free) errNotMarked
 
+/-! ### Rings -/
+
+/-- The ring whose authority is this account, written at `ring`: Poseidon of the two halves of
+    its address. The account must have signed the instruction. A ring's authority is a program
+    address, which signs only when its program calls the pool, so this is the gate a ringed note
+    passes through. -/
+@[noinline] def ringOfSigner (authority ring : Ptr) : SolanaM Unit := do
+  AccountView.requireNonDup authority
+  let signed ← AccountView.isSigner authority
+  SolanaM.require signed Err.missingRequiredSignature
+  let buf ← stackAlloc 96
+  let key := AccountView.keyPtr authority
+  let k0 ← loadU64 key 0
+  let k1 ← loadU64 key 8
+  let k2 ← loadU64 key 16
+  let k3 ← loadU64 key 24
+  storeU64 buf 0 0
+  storeU64 buf 8 0
+  storeU64 buf 16 k0
+  storeU64 buf 24 k1
+  storeU64 buf 32 0
+  storeU64 buf 40 0
+  storeU64 buf 48 k2
+  storeU64 buf 56 k3
+  storeU64 buf 64 buf
+  storeU64 buf 72 32
+  storeU64 buf 80 (buf + 32)
+  storeU64 buf 88 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian (buf + 64) 2 ring
+  SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
+
 /-! ### Spend -/
 
-/-- Poseidon(root, nullifier, first new leaf, second new leaf, amount paid, recipient), written
-    where the multiplication reads its scalar. An address is 32 bytes and a field element is a
+/-- Poseidon(root, nullifier, first new leaf, second new leaf, amount paid, recipient, ring of
+    the note spent, ring of the new notes), written where the multiplication reads its scalar. An address is 32 bytes and a field element is a
     little less, so the recipient goes in as two halves of 16 bytes, each a 32-byte big-endian
     number. -/
-@[noinline] def hashPublicInput (root recipient nullifier out1 out2 amount mulIn : UInt64) :
+@[noinline] def hashPublicInput (root recipient nullifier out1 out2 amount inRing outRing mulIn : UInt64) :
     SolanaM Unit := do
   let buf ← stackAlloc 96
   let key := AccountView.keyPtr recipient
@@ -304,7 +348,7 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 buf 48 k2
   storeU64 buf 56 k3
   writeAmountField (buf + 64) amount
-  let vals ← stackAlloc 112
+  let vals ← stackAlloc 144
   storeU64 vals 0  root
   storeU64 vals 8  32
   storeU64 vals 16 nullifier
@@ -319,18 +363,23 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
   storeU64 vals 88 32
   storeU64 vals 96 (buf + 32)
   storeU64 vals 104 32
-  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 7 (mulIn + 64)
+  storeU64 vals 112 inRing
+  storeU64 vals 120 32
+  storeU64 vals 128 outRing
+  storeU64 vals 136 32
+  let rc ← poseidon Poseidon.bn254X5 Poseidon.bigEndian vals 9 (mulIn + 64)
   SolanaM.require (rc == 0) Examples.PrivateSpend.errValues
 
-/-- The proof at `proof` shows a note of the tree with this root and this nullifier, whose amount
-    is `amount` and the amounts of the two new leaves together, for this recipient. -/
-@[noinline] def verifySpend (root recipient proof nullifier out1 out2 amount : UInt64) :
+/-- The proof at `proof` shows a note of the tree with this root and this nullifier, in the ring
+    `inRing`, whose amount is `amount` and the amounts of the two new leaves together, which are
+    in the ring `outRing`, for this recipient. -/
+@[noinline] def verifySpend (root recipient proof nullifier out1 out2 amount inRing outRing : UInt64) :
     SolanaM Unit := do
   let pairing ← stackAlloc 768
   let mulIn ← stackAlloc 96
   let addIn ← stackAlloc 128
   Examples.ShieldedPoolKey.write pairing mulIn addIn
-  hashPublicInput root recipient nullifier out1 out2 amount mulIn
+  hashPublicInput root recipient nullifier out1 out2 amount inRing outRing mulIn
   Examples.PrivateSpend.loadProof proof pairing
   Examples.PrivateSpend.prepareInput pairing mulIn addIn
   Examples.PrivateSpend.checkPairing pairing
@@ -344,8 +393,8 @@ def handleDeposit (depositor progId ix ixLen : Ptr) : SolanaM Unit := do
     is looked at, and written last, after the proof is accepted, the two new notes have joined
     the tree and the nullifier's account is marked. So the payment does not depend on anything
     those steps do in between. -/
-def spendWith (pool recipient nf payer sysProg progId ix ixLen : Ptr) : SolanaM Unit := do
-  SolanaM.require (ixLen == 265) Err.invalidInstructionData
+def spendWith (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 297) Err.invalidInstructionData
   requirePool pool progId
   AccountView.requireNonDup recipient
   let writable ← AccountView.isWritable recipient
@@ -364,19 +413,30 @@ def spendWith (pool recipient nf payer sysProg progId ix ixLen : Ptr) : SolanaM 
   let newPool ← checkedSub64 poolBal amount Err.insufficientFunds
   let toBal ← AccountView.lamports recipient
   let newTo ← checkedAdd64 toBal amount
-  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 161) (ix + 193) amount
+  verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 161) (ix + 193) amount inRing (ix + 265)
   insertLeaf pool (ix + 161)
   insertLeaf pool (ix + 193)
   markSpent sysProg payer nf progId (ix + 129)
   settleSpend pool recipient newPool newTo
 
-/-- The accounts of a spend, in the order the instruction gives them. -/
-def handleSpend (pool progId ix ixLen : Ptr) : SolanaM Unit := do
+/-- The accounts of a spend, in the order the instruction gives them. With a sixth account the
+    note spent is in that account's ring, and the account must have signed. With five, it is in
+    no ring: the ring is zero, and a proof for a ringed note does not fit. -/
+def handleSpend (pool progId ix ixLen n : UInt64) : SolanaM Unit := do
   let recipient ← AccountView.nextCursor pool
   let nf ← AccountView.nextCursor recipient
   let payer ← AccountView.nextCursor nf
   let sysProg ← AccountView.nextCursor payer
-  spendWith pool recipient nf payer sysProg progId ix ixLen
+  let ring ← stackAlloc 32
+  if n >= 6 then
+    let authority ← AccountView.nextCursor sysProg
+    ringOfSigner authority ring
+  else
+    storeU64 ring 0 0
+    storeU64 ring 8 0
+    storeU64 ring 16 0
+    storeU64 ring 24 0
+  spendWith pool recipient nf payer sysProg progId ix ixLen ring
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, a0, ix, progId) ← Input.parseIxOnly input
@@ -390,7 +450,7 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     handleDeposit a0 progId ix.ptr ix.len
   else if op == 2 then
     SolanaM.require (n >= 5) Err.notEnoughAccountKeys
-    handleSpend a0 progId ix.ptr ix.len
+    handleSpend a0 progId ix.ptr ix.len n
   else
     SolanaM.fail Err.invalidInstructionData
 
@@ -408,8 +468,9 @@ theorem byteSwap64_example : byteSwap64 0x0102030405060708 = 0x0807060504030201 
 
 /-- **THEOREM (`verifySpend_ok`)**: the proof check succeeds only if the runtime's pairing
     function answered one for the pairing buffer. -/
-theorem verifySpend_ok (root recipient proof nullifier out1 out2 amount : UInt64) (s s' : SvmState)
-    (h : verifySpend root recipient proof nullifier out1 out2 amount s = .ok () s') :
+theorem verifySpend_ok (root recipient proof nullifier out1 out2 amount inRing outRing : UInt64)
+    (s s' : SvmState)
+    (h : verifySpend root recipient proof nullifier out1 out2 amount inRing outRing s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   unfold verifySpend at h
   obtain ⟨pairing, _, _, h1⟩ := bind_ok_elim h
@@ -420,23 +481,6 @@ theorem verifySpend_ok (root recipient proof nullifier out1 out2 amount : UInt64
   obtain ⟨_, _, _, h6⟩ := bind_ok_elim h5
   obtain ⟨_, s1, _, h7⟩ := bind_ok_elim h6
   exact ⟨pairing, s1, checkPairing_ok pairing s1 s' h7⟩
-
-/-- A spend is `spendWith` for the accounts after the pool, and finding them changes nothing.
-    The theorems below are stated for `spendWith`. -/
-theorem handleSpend_ok (pool progId ix ixLen : Ptr) (s s' : SvmState)
-    (h : handleSpend pool progId ix ixLen s = .ok () s') :
-    ∃ recipient nf payer sysProg,
-      spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s' := by
-  unfold handleSpend at h
-  obtain ⟨recipient, s1, h1, k1⟩ := bind_ok_elim h
-  obtain ⟨nf, s2, h2, k2⟩ := bind_ok_elim k1
-  obtain ⟨payer, s3, h3, k3⟩ := bind_ok_elim k2
-  obtain ⟨sysProg, s4, h4, k4⟩ := bind_ok_elim k3
-  rw [AccountView.nextCursor_exact] at h1 h2 h3 h4
-  simp only [SvmStep.ok.injEq] at h1 h2 h3 h4
-  have e : s4 = s := by rw [← h4.2, ← h3.2, ← h2.2, ← h1.2]
-  rw [e] at k4
-  exact ⟨recipient, nf, payer, sysProg, k4⟩
 
 /-! ### Keys, and the roots the pool holds -/
 
@@ -639,20 +683,40 @@ theorem markSpent_ok {sysProg payer nf progId nullifier : Ptr} {s s' : SvmState}
   rw [← hOwn.1, hb'] at hnot
   exact absurd hnot (by decide)
 
+/-! ### The ring's gate -/
+
+/-- **THEOREM (`ringOfSigner_ok`)**: the pool takes an account as a ring's authority only if that
+    account signed the instruction. So a spend that names a ring has that ring's signature, and
+    a ring's authority, being a program address, signs only when the ring's program calls. -/
+theorem ringOfSigner_ok {authority ring : Ptr} {s s' : SvmState}
+    (h : ringOfSigner authority ring s = .ok () s') : s.readU8 (authority + 1) ≠ 0 := by
+  unfold ringOfSigner at h
+  obtain ⟨_, s1, hDup, h1⟩ := bind_ok_elim h
+  obtain ⟨signed, s2, hSg, h2⟩ := bind_ok_elim h1
+  obtain ⟨_, _, hReq, _⟩ := bind_ok_elim h2
+  have e1 : s1 = s := ((AccountView.requireNonDup_ok_iff _ _ _ _).mp hDup).2
+  rw [e1] at hSg
+  simp only [AccountView.isSigner, rawLoadU8, Bind.bind, SolanaM.bind, Pure.pure, SolanaM.pure,
+    SvmStep.ok.injEq] at hSg
+  have hsigned : signed = true := (require_ok hReq).1
+  rw [← hSg.1] at hsigned
+  simpa using hsigned
+
 /-! ### The steps of a spend -/
 
 /-- The steps of a spend that succeeds, with everything before the proof check read from the
     state the instruction started in: the nullifier's account, the root, the amount, and the two
     balances the settlement will write. The theorems below all start here. -/
-theorem spendWith_steps {pool recipient nf payer sysProg progId ix ixLen : Ptr} {s s' : SvmState}
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+theorem spendWith_steps {pool recipient nf payer sysProg progId ix ixLen inRing : Ptr} {s s' : SvmState}
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     ∃ sv si sj sm,
       OwnerIsSystem s nf ∧
       s.readU64 (ix + 225) ≤ s.readU64 (pool + 72) ∧
       s.readU64 (recipient + 72) ≤ s.readU64 (recipient + 72) + s.readU64 (ix + 225) ∧
       requireKnownRoot (AccountView.dataPtr pool + offRoots) (ix + 233)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))) s = .ok () s ∧
-      verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 161) (ix + 193) (s.readU64 (ix + 225)) s = .ok () sv ∧
+      verifySpend (ix + 233) recipient (ix + 1) (ix + 129) (ix + 161) (ix + 193) (s.readU64 (ix + 225))
+        inRing (ix + 265) s = .ok () sv ∧
       insertLeaf pool (ix + 161) sv = .ok () si ∧
       insertLeaf pool (ix + 193) si = .ok () sj ∧
       markSpent sysProg payer nf progId (ix + 129) sj = .ok () sm ∧
@@ -727,18 +791,18 @@ theorem spendWith_steps {pool recipient nf payer sysProg progId ix ixLen : Ptr} 
     Like `Examples.PrivateSpend`'s, it is a statement about the model of `LeanSVM.Runtime`: it
     holds for every pairing function, and does not say what the buffer holds. -/
 theorem shieldedPool_pays_only_what_the_pairing_accepts
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     ∃ pairing s1, PairingAnsweredOne pairing s1 := by
   obtain ⟨sv, _, _, _, _, _, _, _, hVer, _, _, _, _⟩ := spendWith_steps h
-  exact verifySpend_ok _ _ _ _ _ _ _ s sv hVer
+  exact verifySpend_ok _ _ _ _ _ _ _ _ _ s sv hVer
 
 /-- **THEOREM (`shieldedPool_spends_against_a_recorded_root`)**: a spend succeeds only if the root
     it names is one of the roots the pool holds in its ring, in the state the instruction
     started in. A proof against a root the pool never had is not looked at. -/
 theorem shieldedPool_spends_against_a_recorded_root
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     ∃ p ∈ rootEntries (AccountView.dataPtr pool + offRoots)
         (s.readU64 (pool + (ABI.accDataOffset + offRootCount))).toNat,
       SameKey s p (ix + 233) := by
@@ -749,8 +813,8 @@ theorem shieldedPool_spends_against_a_recorded_root
     in the state the instruction started in, the system program still owns the nullifier's
     account. -/
 theorem shieldedPool_takes_only_an_unused_nullifier_account
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     OwnerIsSystem s nf := by
   obtain ⟨_, _, _, _, hfresh, _⟩ := spendWith_steps h
   exact hfresh
@@ -790,15 +854,15 @@ theorem settleSpend_ok {pool recipient newPool newTo : UInt64} {s s' : SvmState}
     Both are tested on LiteSVM, not proved. The conditions say that addresses do not wrap and
     that the three accounts come in the order the instruction gives them. -/
 theorem shieldedPool_no_double_spend
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr)
-    (recipient2 payer2 sysProg2 ix2 ixLen2 : Ptr) (s s' s'' : SvmState)
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr)
+    (recipient2 payer2 sysProg2 ix2 ixLen2 inRing2 : Ptr) (s s' s'' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hn : nf ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient) (hrn : recipient + 80 ≤ nf)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
-    spendWith pool recipient2 nf payer2 sysProg2 progId ix2 ixLen2 s' ≠ .ok () s'' := by
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
+    spendWith pool recipient2 nf payer2 sysProg2 progId ix2 ixLen2 inRing2 s' ≠ .ok () s'' := by
   intro h2
-  have hfresh := shieldedPool_takes_only_an_unused_nullifier_account _ _ _ _ _ _ _ _ s' s'' h2
+  have hfresh := shieldedPool_takes_only_an_unused_nullifier_account _ _ _ _ _ _ _ _ _ s' s'' h2
   obtain ⟨_, _, _, sm, _, _, _, _, _, _, _, hMark, hSettle⟩ := spendWith_steps h
   have hmarked := markSpent_ok hMark
   have e := settleSpend_ok hSettle
@@ -853,10 +917,10 @@ theorem settleSpend_balances {pool recipient newPool newTo : UInt64} {s s' : Svm
     balances first and writes them last. The conditions are that addresses do not wrap and that
     the recipient's account comes after the pool's, as the runtime lays them out. -/
 theorem shieldedPool_spend_moves_the_amount
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     s.readU64 (ix + 225) ≤ s.readU64 (pool + 72) ∧
     s.readU64 (recipient + 72) ≤ s.readU64 (recipient + 72) + s.readU64 (ix + 225) ∧
     s'.readU64 (pool + 72) = s.readU64 (pool + 72) - s.readU64 (ix + 225) ∧
@@ -868,14 +932,14 @@ theorem shieldedPool_spend_moves_the_amount
 /-- **THEOREM (`shieldedPool_spend_conserves_lamports`)**: so the two balances together are what
     they were. -/
 theorem shieldedPool_spend_conserves_lamports
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     s'.readU64 (pool + 72) + s'.readU64 (recipient + 72) =
       s.readU64 (pool + 72) + s.readU64 (recipient + 72) := by
   obtain ⟨_, _, hpool, hrec⟩ :=
-    shieldedPool_spend_moves_the_amount pool recipient nf payer sysProg progId ix ixLen s s' hp hr hpr h
+    shieldedPool_spend_moves_the_amount pool recipient nf payer sysProg progId ix ixLen inRing s s' hp hr hpr h
   rw [hpool, hrec]
   bv_decide
 
@@ -883,15 +947,15 @@ theorem shieldedPool_spend_conserves_lamports
     out, which is a transfer between notes, leaves the pool's balance and the recipient's
     exactly as they were. -/
 theorem shieldedPool_private_transfer_moves_no_lamports
-    (pool recipient nf payer sysProg progId ix ixLen : Ptr) (s s' : SvmState)
+    (pool recipient nf payer sysProg progId ix ixLen inRing : Ptr) (s s' : SvmState)
     (hp : pool ≤ 0x0000FFFFFFFFFFFF) (hr : recipient ≤ 0x0000FFFFFFFFFFFF)
     (hpr : pool + 80 ≤ recipient)
     (hzero : s.readU64 (ix + 225) = 0)
-    (h : spendWith pool recipient nf payer sysProg progId ix ixLen s = .ok () s') :
+    (h : spendWith pool recipient nf payer sysProg progId ix ixLen inRing s = .ok () s') :
     s'.readU64 (pool + 72) = s.readU64 (pool + 72) ∧
     s'.readU64 (recipient + 72) = s.readU64 (recipient + 72) := by
   obtain ⟨_, _, hpool, hrec⟩ :=
-    shieldedPool_spend_moves_the_amount pool recipient nf payer sysProg progId ix ixLen s s' hp hr hpr h
+    shieldedPool_spend_moves_the_amount pool recipient nf payer sysProg progId ix ixLen inRing s s' hp hr hpr h
   rw [hzero] at hpool hrec
   exact ⟨by rw [hpool]; bv_decide, by rw [hrec]; bv_decide⟩
 
